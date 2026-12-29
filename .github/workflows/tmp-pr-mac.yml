@@ -1,0 +1,29 @@
+name: tmp PR measurements on a Mac
+on: { push: { branches: [tmp-pr-mac] } }
+permissions: { contents: read }
+env: { CARGO_TARGET_DIR: "${{ github.workspace }}/target", KELVIN_COMMIT_HASH: ci, KELVIN_OFFLINE: "1" }
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: rustup update stable --no-self-update
+      - name: Boards
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse -b 10.0.0 https://gitlab.com/kicad/code/kicad.git ref || git clone -q --depth 1 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git ref
+          cd ref && git sparse-checkout set demos/vme-wren demos/pic_programmer demos/video demos/jetson-agx-thor-baseboard && ls demos/vme-wren
+      - name: Build
+        run: |
+          git config user.name x; git config user.email x@example.com
+          for n in 212 213 214 219; do git fetch -q origin pull/$n/head:pr$n; done
+          mkdir bins
+          b() { cargo build --profile perf -p kelvin-cli 2>&1 | tail -2; cp target/perf/kelvin bins/$1; }
+          git checkout -q origin/main; b base
+          git merge -q --no-edit pr212 pr213; b cli
+          git merge -q --no-edit pr214; b mimalloc
+          git checkout -q origin/main; git merge -q --no-edit pr219; b io
+          cp bins/base bins/stripped; strip bins/stripped; ls -l bins
+      - name: Measure
+        run: bash tmp-measure.sh
