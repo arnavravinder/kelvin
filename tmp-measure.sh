@@ -10,8 +10,11 @@ def jobs(b):
     yield 'gerbers',['pcb','export','gerbers','-o','out/',p]
     yield 'svg',['pcb','export','svg','-l','F.Cu,B.Cu,Edge.Cuts','-o','out/a.svg',p]
     yield 'drc',['pcb','drc','--format','json','-o','out/d.json',p]
+    yield 'fill',['pcb','drc','--refill-zones','--format','json','-o','out/d.json',p]
+    yield 'step',['pcb','export','step','--board-only','-f','-o','out/a.step',p]
+    yield 'netlist',['sch','export','netlist','-o','out/n.net',B[b]+'.kicad_sch']
     yield 'bom',['sch','export','bom','-o','out/b.csv',B[b]+'.kicad_sch']
-V=['base','cli','mimalloc','io','stripped']
+V=['base','mimalloc','speed']
 def table(name,cases,n):
     r={v:[] for v in cases}
     for i in range(n+2):
