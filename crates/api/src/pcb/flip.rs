@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 
 use super::commit::{call, item_status};
 use super::geometry::with_expr_board;
+use super::items::ItemResolver;
 use super::move_items::stage_replacement;
-use super::{board, resolve_item, ItemRef, PcbHandler};
+use super::{board, ItemRef, PcbHandler};
 use crate::board::BoardCtx;
 use crate::kiapi::board::commands as bc;
 use crate::kiapi::common::commands as cmd;
@@ -65,11 +66,12 @@ impl PcbHandler {
         let direction_name = if direction == FlipDirection::LeftRight { "left_right" } else { "top_bottom" };
         {
             let (_, board) = board(engine)?;
+            let resolver = ItemResolver::new(board, self.board_uuid, request.items.len());
             let context = FlipContext::new(board);
             let ctx = BoardCtx::new(board, self.board_uuid);
             for id in &request.items {
                 let uuid = Kiid::parse(&id.value);
-                let Some(found) = uuid.and_then(|uuid| resolve_item(board, self.board_uuid, uuid)) else {
+                let Some(found) = uuid.and_then(|uuid| resolver.resolve(uuid)) else {
                     let message = format!("an item with UUID {} does not exist", id.value);
                     response.flipped_items.push(bc::ItemFlipResult { status: Some(item_status(cmd::ItemStatusCode::IscNonexistent, message)), item: None });
                     continue;
@@ -92,18 +94,18 @@ impl PcbHandler {
                                 return Err(unported(&reason));
                             }
                         }
-                        Some(parent.uuid)
+                        Some(parent)
                     }
                 };
                 if let Some(parent) = parent {
-                    let mut footprint = match parents.remove(&parent).or_else(|| self.commits.current(connection, client).footprints.get(&parent).cloned()) {
+                    let mut footprint = match parents.remove(&parent.uuid).or_else(|| self.commits.current(connection, client).footprints.get(&parent.uuid).cloned()) {
                         Some(footprint) => footprint,
-                        None => board.footprints.iter().find(|footprint| footprint.uuid == parent).map(|footprint| kelvin_engine::pcb::footprint::Footprint::clone(footprint)).expect("the parent of a resolved child exists"),
+                        None => parent.clone(),
                     };
                     flip_footprint_child(&mut footprint, uuid, direction, &context);
                     let packed = child_ref(&footprint, uuid).map(|item| item.pack(&ctx));
                     response.flipped_items.push(bc::ItemFlipResult { status: Some(item_status(cmd::ItemStatusCode::IscOk, "")), item: packed });
-                    parents.insert(parent, footprint);
+                    parents.insert(parent.uuid, footprint);
                     continue;
                 }
                 let design = engine.design();
