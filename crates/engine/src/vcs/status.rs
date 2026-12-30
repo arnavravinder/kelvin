@@ -89,10 +89,80 @@ fn worktree_flag(code: u8) -> u32 {
     }
 }
 
-fn parse_porcelain(output: &[u8]) -> Vec<(String, u32)> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BranchHeader {
+    pub head_oid: Option<String>,
+    pub head_name: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead_behind: Option<(u64, u64)>,
+}
+
+impl BranchHeader {
+    pub(crate) fn is_unborn(&self) -> bool {
+        self.head_oid.is_none()
+    }
+
+    pub(crate) fn current_branch_name(&self) -> String {
+        if self.is_unborn() {
+            return String::new();
+        }
+        self.head_name.clone().unwrap_or_else(|| "HEAD".to_string())
+    }
+
+    pub(crate) fn head_hash(&self, short: bool) -> String {
+        let Some(hash) = self.head_oid.as_deref() else {
+            return "no hash".to_string();
+        };
+        if short { hash[..8.min(hash.len())].to_string() } else { hash.to_string() }
+    }
+
+    pub(crate) fn has_local_commits(&self) -> bool {
+        if self.is_unborn() {
+            return false;
+        }
+        match self.ahead_behind {
+            Some((ahead, _)) => ahead > 0,
+            None => true,
+        }
+    }
+
+    pub(crate) fn has_upstream(&self) -> bool {
+        self.ahead_behind.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StatusSnapshot {
+    pub header: BranchHeader,
+    pub entries: Vec<(String, u32)>,
+}
+
+fn parse_porcelain_v2(output: &[u8]) -> StatusSnapshot {
     let text = String::from_utf8_lossy(output);
+    let mut header = BranchHeader::default();
     let mut entries = Vec::new();
     for record in text.split('\0').filter(|record| !record.is_empty()) {
+        if let Some(meta) = record.strip_prefix("# ") {
+            if let Some(oid) = meta.strip_prefix("branch.oid ") {
+                if oid != "(initial)" {
+                    header.head_oid = Some(oid.to_string());
+                }
+            } else if let Some(name) = meta.strip_prefix("branch.head ") {
+                if name != "(detached)" {
+                    header.head_name = Some(name.to_string());
+                }
+            } else if let Some(upstream) = meta.strip_prefix("branch.upstream ") {
+                header.upstream = Some(upstream.to_string());
+            } else if let Some(ab) = meta.strip_prefix("branch.ab ") {
+                let mut parts = ab.split_whitespace();
+                if let (Some(ahead), Some(behind)) = (parts.next(), parts.next())
+                    && let (Some(ahead), Some(behind)) = (ahead.strip_prefix('+').and_then(|v| v.parse().ok()), behind.strip_prefix('-').and_then(|v| v.parse().ok()))
+                {
+                    header.ahead_behind = Some((ahead, behind));
+                }
+            }
+            continue;
+        }
         let (kind, rest) = record.split_at(1);
         match kind {
             "1" => {
@@ -109,7 +179,7 @@ fn parse_porcelain(output: &[u8]) -> Vec<(String, u32)> {
             _ => {}
         }
     }
-    entries
+    StatusSnapshot { header, entries }
 }
 
 impl Repo {
@@ -117,28 +187,52 @@ impl Repo {
         self.git().try_run(&["status", "--porcelain=v2", "-z", "--no-renames"]).is_some_and(|output| !output.is_empty())
     }
 
-    pub fn file_status(&self, pathspec: &str) -> Result<BTreeMap<String, FileStatus>, VcsError> {
-        let mut status_args = vec!["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames"];
-        let mut list_args = vec!["ls-files", "-z", "--cached"];
+    pub(crate) fn status_snapshot(&self, pathspec: &str, all_untracked: bool) -> Result<Option<StatusSnapshot>, VcsError> {
+        let mut status_args = vec!["status", "--porcelain=v2", "-z", "--branch", "--no-renames"];
+        if all_untracked {
+            status_args.push("--untracked-files=all");
+        }
         if !pathspec.is_empty() {
             status_args.extend(["--", pathspec]);
-            list_args.extend(["--", pathspec]);
         }
-        let mut bits: BTreeMap<String, u32> = BTreeMap::new();
         let status = self.git().output(&status_args)?;
         if !status.status.success() {
-            return Ok(BTreeMap::new());
+            return Ok(None);
         }
-        for (path, flag) in parse_porcelain(&status.stdout) {
-            *bits.entry(path).or_default() |= flag;
+        Ok(Some(parse_porcelain_v2(&status.stdout)))
+    }
+
+    pub(crate) fn cached_files(&self, pathspec: &str) -> Result<Vec<String>, VcsError> {
+        let mut list_args = vec!["ls-files", "-z", "--cached"];
+        if !pathspec.is_empty() {
+            list_args.extend(["--", pathspec]);
         }
-        for path in self.git().run(&list_args)?.split('\0').filter(|path| !path.is_empty()) {
-            bits.entry(path.to_string()).or_default();
+        Ok(self.git().run(&list_args)?.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect())
+    }
+
+    pub(crate) fn merge_file_status(snapshot: &StatusSnapshot, cached: Vec<String>) -> BTreeMap<String, FileStatus> {
+        let mut bits: BTreeMap<String, u32> = BTreeMap::new();
+        for (path, flag) in &snapshot.entries {
+            *bits.entry(path.clone()).or_default() |= *flag;
         }
-        Ok(bits
-            .into_iter()
+        for path in cached {
+            bits.entry(path).or_default();
+        }
+        bits.into_iter()
             .map(|(path, flags)| (path.clone(), FileStatus { path, status: convert_status(flags), flags }))
-            .collect())
+            .collect()
+    }
+
+    pub(crate) fn file_status_from(&self, pathspec: &str, snapshot: Option<&StatusSnapshot>) -> Result<BTreeMap<String, FileStatus>, VcsError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(Self::merge_file_status(snapshot, self.cached_files(pathspec)?))
+    }
+
+    pub fn file_status(&self, pathspec: &str) -> Result<BTreeMap<String, FileStatus>, VcsError> {
+        let snapshot = self.status_snapshot(pathspec, true)?;
+        self.file_status_from(pathspec, snapshot.as_ref())
     }
 
     pub fn current_branch_name(&self) -> String {

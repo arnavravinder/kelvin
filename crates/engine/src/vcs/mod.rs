@@ -17,6 +17,7 @@ mod remote;
 pub mod review;
 mod secrets;
 pub mod sha256;
+mod snapshot;
 mod ssh;
 mod status;
 pub mod three_way;
@@ -44,13 +45,15 @@ pub use history::{CommitDetails, DifferentFiles, format_commit_date, format_iso_
 pub use history_config::{BackupLocation, HistoryConfig, autosave_root, local_history_dir, project_key_suffix};
 pub use history_savers::{HistoryFileData, HistoryManager, Saver, collect_autosave_file_pairs};
 pub use index::{CommitError, IndexChange, UserConfig};
-pub use integration::{git_enabled, integration_disabled, set_integration_disabled};
+pub(crate) use index::repo_config_of;
+pub use integration::{integration_disabled, set_integration_disabled};
 pub use init::{InitResult, initialize_repository, is_repository, remove_vcs};
 pub use local_history::{LocalHistory, Snapshot, SnapshotResult, is_project_file, project_file_names};
 pub use recovery_offer::{DraftState, RecoveryOffer, SaveJournal};
 pub use pcb_merge::{PcbDifferences, PcbMerge, PcbMergeError, compare_boards, merge_boards, merge_pcb_text};
 pub use preferences::{GitPreferences, UPDATE_INTERVAL_MAX, default_git_author, default_ssh_key, git_preferences, repositories, repository_problem, repository_ssh_key, save_repositories, set_git_preferences, set_repository_login, Repository};
 pub use secrets::{address_without_user, delete_secret, get_secret, remote_user, store_secret, stored_password};
+pub use snapshot::{PanelSnapshot, panel_snapshot};
 pub use ssh::{KEY_PASSWORD_ACCOUNT, forget_key_password, has_key_password, ssh_command, store_key_password};
 pub use remote::{ConnType, PullOutcome, PullResult, PushResult, address_conn_type, clone_repository, is_private_key_encrypted, remote_url, repository_name};
 pub use status::{FileStatus, GitStatus, convert_status, flags, update_remote_status};
@@ -109,8 +112,8 @@ impl Git {
         command
             .args(["-c", "core.quotepath=false"])
             .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
@@ -132,12 +135,23 @@ impl Git {
 
     pub(crate) fn run_with(&self, args: &[&str], env: &[(&str, &str)], input: &[u8], limit: Option<Duration>) -> Result<String, VcsError> {
         use std::io::{Read, Write};
+        if input.is_empty() && limit.is_none() {
+            let mut command = self.command(args);
+            command.envs(env.iter().copied());
+            let output = command.output().map_err(VcsError::Launch)?;
+            return checked(args, output).map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        }
         let mut command = self.command(args);
-        command.envs(env.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.envs(env.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() });
         let mut child = command.spawn().map_err(VcsError::Launch)?;
-        let mut stdin = child.stdin.take().expect("standard input is piped");
-        let input = input.to_vec();
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let writer = if input.is_empty() {
+            None
+        } else {
+            let mut stdin = child.stdin.take().expect("standard input is piped");
+            let input = input.to_vec();
+            Some(std::thread::spawn(move || stdin.write_all(&input)))
+        };
         let reader = |pipe: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {
                 let mut bytes = Vec::new();
@@ -167,7 +181,9 @@ impl Git {
                 None => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        let _ = writer.join();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         let output = Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() };
         checked(args, output).map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -204,9 +220,14 @@ pub struct Repo {
 impl Repo {
     pub fn discover(dir: &Path) -> Result<Repo, VcsError> {
         let here = Git::new(dir);
-        let top = here.try_run(&["rev-parse", "--show-toplevel"]).ok_or_else(|| VcsError::NotRepository(dir.to_path_buf()))?;
-        let prefix = here.try_run(&["rev-parse", "--show-prefix"]).unwrap_or_default().trim_end_matches(['\n', '\r']).to_string();
-        let workdir = PathBuf::from(top.trim_end_matches(['\n', '\r']));
+        let output = here.try_run(&["rev-parse", "--show-toplevel", "--show-prefix"]).ok_or_else(|| VcsError::NotRepository(dir.to_path_buf()))?;
+        let mut lines = output.split('\n');
+        let top = lines.next().unwrap_or_default().trim_end_matches('\r');
+        if top.is_empty() {
+            return Err(VcsError::NotRepository(dir.to_path_buf()));
+        }
+        let prefix = lines.next().unwrap_or_default().trim_end_matches('\r').to_string();
+        let workdir = PathBuf::from(top);
         Ok(Repo { git: Git::new(&workdir), workdir, prefix })
     }
 

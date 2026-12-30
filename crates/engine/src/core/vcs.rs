@@ -393,40 +393,78 @@ fn repository(project: &VcsProject, _: &Args) -> Result<Value, CommandError> {
     let Ok(repo) = Repo::discover(&project.dir) else {
         return Ok(json!({ "repository": false, "directory": project.dir.to_string_lossy() }));
     };
-    let user = repo.user_config();
-    let remote = repo.remote_name();
-    let remote_url = repo.git().try_run(&["remote", "get-url", &repo.remote_name_or_default()]).map(|url| url.trim().to_string()).unwrap_or_default();
+    let (status, remotes, projects, (user, branch_remote)) = std::thread::scope(|scope| {
+        let remotes = scope.spawn(|| repo.remotes());
+        let projects = scope.spawn(|| repo.project_dirs_at_head());
+        let status = repo.status_snapshot("", false).ok().flatten();
+        let branch = status.as_ref().and_then(|s| s.header.head_name.as_deref());
+        let config = vcs::repo_config_of(repo.git(), branch);
+        let remotes = remotes.join().expect("vcs remotes thread finished");
+        let projects = projects.join().expect("vcs projects thread finished");
+        (status, remotes, projects, config)
+    });
+    let header = status.as_ref().map(|s| &s.header);
+    let unborn = header.is_none_or(|h| h.is_unborn());
+    let (branch, upstream, remote, remote_name, has_local_commits, head, projects) = match header {
+        Some(header) => (
+            header.current_branch_name(),
+            remotes.upstream_shorthand(header, branch_remote.as_deref()),
+            remotes.remote_name(header, branch_remote.as_deref()),
+            remotes.remote_name_or_default(header, branch_remote.as_deref()),
+            header.has_local_commits(),
+            header.head_hash(false),
+            if unborn { Vec::new() } else { projects },
+        ),
+        None => (String::new(), String::new(), String::new(), "origin".to_string(), false, "no hash".to_string(), Vec::new()),
+    };
+    let remote_url = remotes.url_of(&remote_name);
+    let ssh_key = if remote_url.is_empty() { None } else { vcs::repository_ssh_key(&remote_url) };
+    let ssh_key_has_password = ssh_key.as_deref().is_some_and(vcs::has_key_password);
     Ok(json!({
         "repository": true,
         "workdir": repo.workdir().to_string_lossy().replace('\\', "/"),
         "project_prefix": repo.prefix(),
-        "branch": repo.current_branch_name(),
-        "upstream": repo.upstream_shorthand(),
+        "branch": branch,
+        "upstream": upstream,
         "remote": remote,
         "remote_url": remote_url,
         "connection": vcs::address_conn_type(&remote_url).name(),
         "remote_user": vcs::remote_user(&remote_url),
         "has_password": vcs::stored_password(&remote_url),
-        "ssh_key": vcs::repository_ssh_key(&remote_url).unwrap_or_default(),
-        "ssh_key_has_password": vcs::repository_ssh_key(&remote_url).is_some_and(|key| vcs::has_key_password(&key)),
+        "ssh_key": ssh_key.unwrap_or_default(),
+        "ssh_key_has_password": ssh_key_has_password,
         "default_ssh_key": vcs::default_ssh_key().unwrap_or_default(),
-        "has_remote": repo.has_push_and_pull_remote(),
-        "has_changes": repo.has_changed_files(),
-        "has_local_commits": repo.has_local_commits(),
-        "head": repo.current_hash(false),
+        "has_remote": remotes.has_remote(),
+        "has_changes": status.as_ref().is_some_and(|s| !s.entries.is_empty()),
+        "has_local_commits": has_local_commits,
+        "head": head,
         "author": { "name": user.name, "email": user.email },
-        "projects": repo.project_dirs(),
+        "projects": projects,
     }))
 }
 
 fn status(project: &VcsProject, args: &Args) -> Result<Value, CommandError> {
     let repo = repo(project)?;
     let pathspec = if args.text("scope") == "project" { repo.prefix() } else { "" };
-    let mut files = repo.file_status(pathspec).map_err(refused)?;
-    let different = repo.different_files();
-    vcs::update_remote_status(&different.ahead, &different.behind, &mut files);
+    let snapshot = repo.status_snapshot(pathspec, true).map_err(refused)?;
+    let mut files = repo.file_status_from(pathspec, snapshot.as_ref()).map_err(refused)?;
+    let (branch, upstream) = match snapshot.as_ref().map(|s| &s.header) {
+        Some(header) => {
+            let different = repo.different_files_with(header);
+            vcs::update_remote_status(&different.ahead, &different.behind, &mut files);
+            let upstream = if header.is_unborn() || header.head_name.is_none() {
+                String::new()
+            } else if header.has_upstream() {
+                header.upstream.clone().unwrap_or_default()
+            } else {
+                repo.remotes().upstream_shorthand(header, None)
+            };
+            (header.current_branch_name(), upstream)
+        }
+        None => (String::new(), String::new()),
+    };
     let files: Vec<Value> = files.values().map(|file| file_json(&file.path, file.status.name(), file.flags)).collect();
-    Ok(json!({ "branch": repo.current_branch_name(), "upstream": repo.upstream_shorthand(), "files": files }))
+    Ok(json!({ "branch": branch, "upstream": upstream, "files": files }))
 }
 
 fn log(project: &VcsProject, args: &Args) -> Result<Value, CommandError> {
@@ -451,15 +489,17 @@ fn diff(project: &VcsProject, args: &Args) -> Result<Value, CommandError> {
 
 fn branches(project: &VcsProject, _: &Args) -> Result<Value, CommandError> {
     let repo = repo(project)?;
-    let all: Vec<Value> = repo
-        .switch_branches()
+    let listing = repo.list_branches();
+    let current = listing.current.unwrap_or_else(|| repo.current_branch_name());
+    let all: Vec<Value> = listing
+        .all
         .into_iter()
         .map(|(name, data)| {
             let date_text = vcs::format_commit_date(data.last_updated);
             json!({ "name": name, "message": data.commit_string, "date": data.last_updated, "date_text": date_text, "remote": data.is_remote })
         })
         .collect();
-    Ok(json!({ "current": repo.current_branch_name(), "branches": repo.branch_names(), "all": all }))
+    Ok(json!({ "current": current, "branches": listing.names, "all": all }))
 }
 
 fn changes(project: &VcsProject, args: &Args) -> Result<Value, CommandError> {

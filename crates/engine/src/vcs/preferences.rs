@@ -63,8 +63,8 @@ pub fn set_git_preferences_in(dir: &Path, preferences: &GitPreferences) -> Resul
 
 pub fn default_git_author() -> (String, String) {
     let git = super::Git::new(&std::env::temp_dir());
-    let value = |key: &str| git.try_run(&["config", "--get", key]).map(|text| text.trim_end().to_string());
-    match (value("user.name"), value("user.email")) {
+    let user = super::index::user_config_of(&git);
+    match (user.name, user.email) {
         (Some(name), Some(email)) => (name, email),
         _ => (String::new(), String::new()),
     }
