@@ -29,6 +29,20 @@ pub enum MenuAction {
     ToggleIntegration,
 }
 
+pub fn tree_mark(s: &State, path: &Path) -> Option<Mark> {
+    let info = s.vcs.info.as_ref()?;
+    if info.git_off {
+        return None;
+    }
+    if let Some(key) = path.to_str()
+        && !key.contains('\\')
+    {
+        return info.marks.get(key).copied();
+    }
+    let key = path.to_string_lossy().replace('\\', "/");
+    info.marks.get(&key).copied()
+}
+
 pub fn tree_entry(s: &State, path: &Path) -> (Option<Mark>, Vec<MenuRow>) {
     let none = Info::default();
     let info = s.vcs.info.as_ref().unwrap_or(&none);

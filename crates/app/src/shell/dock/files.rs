@@ -33,7 +33,9 @@ pub(crate) fn choose(s: &mut State, files: bool) {
         if let Some(files) = s.manager.files.as_mut() {
             files.refresh();
         }
-        s.vcs_refresh();
+        if s.first_frame || s.vcs.info.is_none() {
+            s.vcs_refresh();
+        }
     }
     if let Some(dir) = kelvin_engine::project::user_settings_dir().filter(|_| !crate::dialogs::session_only()) {
         crate::update_notice::remember_in(&dir, "docks", SETTING, Value::Bool(files));

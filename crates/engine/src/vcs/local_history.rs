@@ -551,7 +551,7 @@ impl LocalHistory {
     }
 
     pub fn snapshots(&self) -> Vec<Snapshot> {
-        if self.git.head_is_unborn() {
+        if !self.history.join(".git").exists() {
             return Vec::new();
         }
         let Some(log) = self.git.try_run(&["log", "--format=%H%x1f%ct%x1f%B%x1e", "HEAD", "--"]) else { return Vec::new() };

@@ -11,7 +11,7 @@ use super::tree_ops;
 use crate::shell::keymap::Action;
 use crate::shell::palette::menu::{Menu, Pick, Row as MenuItem};
 use crate::shell::State;
-use crate::vcs::{MenuAction, MenuRow, Mark, Section, tree_entry};
+use crate::vcs::{MenuAction, MenuRow, Mark, Section, tree_entry, tree_mark};
 use crate::shell::feedback::Kind;
 
 pub struct Row {
@@ -261,7 +261,7 @@ fn in_repository(s: &State, project: &Path, path: &Path) -> PathBuf {
 }
 
 pub fn mark(s: &State, project: &Path, path: &Path) -> Option<Mark> {
-    tree_entry(s, &in_repository(s, project, path)).0
+    tree_mark(s, &in_repository(s, project, path))
 }
 
 #[derive(Clone, Debug, PartialEq)]

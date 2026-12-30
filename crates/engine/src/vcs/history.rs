@@ -3,7 +3,58 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::status::BranchHeader;
 use super::{Repo, VcsError};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Remotes {
+    pub names: Vec<String>,
+    pub urls: BTreeMap<String, String>,
+}
+
+impl Remotes {
+    pub(crate) fn has_remote(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    pub(crate) fn remote_name(&self, header: &BranchHeader, branch_remote: Option<&str>) -> String {
+        if header.is_unborn() {
+            return String::new();
+        }
+        if header.has_upstream() && header.head_name.is_some() {
+            return match branch_remote.unwrap_or_default().trim() {
+                "." => String::new(),
+                name => name.to_string(),
+            };
+        }
+        let remotes: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        match remotes.as_slice() {
+            [only] => (*only).to_string(),
+            _ if remotes.contains(&"origin") => "origin".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn remote_name_or_default(&self, header: &BranchHeader, branch_remote: Option<&str>) -> String {
+        let name = self.remote_name(header, branch_remote);
+        if name.is_empty() { "origin".to_string() } else { name }
+    }
+
+    pub(crate) fn upstream_shorthand(&self, header: &BranchHeader, branch_remote: Option<&str>) -> String {
+        if header.is_unborn() {
+            return String::new();
+        }
+        let Some(branch) = header.head_name.as_deref() else { return String::new() };
+        match header.upstream.as_deref().filter(|_| header.has_upstream()) {
+            Some(upstream) if !upstream.trim().is_empty() => upstream.trim().to_string(),
+            _ => format!("{}/{branch}", self.remote_name_or_default(header, branch_remote)),
+        }
+    }
+
+    pub(crate) fn url_of(&self, name: &str) -> String {
+        self.urls.get(name).cloned().unwrap_or_default()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitDetails {
@@ -56,11 +107,12 @@ impl Repo {
         if rev.starts_with('-') {
             return Err(VcsError::Git { command: "log".to_string(), code: None, message: "a revision does not start with a hyphen".to_string() });
         }
-        if rev == "HEAD" && self.git().head_is_unborn() {
-            return Ok(Vec::new());
-        }
         let limit = format!("--max-count={limit}");
-        let output = self.git().run(&["log", &limit, "--format=%H%x1f%an%x1f%at%x1f%B%x1e", rev, "--"])?;
+        let output = match self.git().run(&["log", &limit, "--format=%H%x1f%an%x1f%at%x1f%B%x1e", rev, "--"]) {
+            Ok(output) => output,
+            Err(_) if rev == "HEAD" && self.git().head_is_unborn() => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         Ok(output
             .split('\x1e')
             .map(|record| record.trim_start_matches('\n'))
@@ -102,10 +154,7 @@ impl Repo {
         current.into_iter().chain(by_time.into_values().rev()).collect()
     }
 
-    pub fn project_dirs(&self) -> Vec<String> {
-        if self.git().head_is_unborn() {
-            return Vec::new();
-        }
+    pub(crate) fn project_dirs_at_head(&self) -> Vec<String> {
         let Some(list) = self.git().try_run(&["ls-tree", "-r", "--name-only", "-z", "HEAD"]) else { return Vec::new() };
         let mut projects: Vec<String> = list
             .split('\0')
@@ -119,6 +168,13 @@ impl Repo {
         projects
     }
 
+    pub fn project_dirs(&self) -> Vec<String> {
+        if self.git().head_is_unborn() {
+            return Vec::new();
+        }
+        self.project_dirs_at_head()
+    }
+
     fn upstream_oid(&self) -> Option<String> {
         self.git().try_run(&["rev-parse", "--verify", "-q", "@{upstream}"]).map(|oid| oid.trim().to_string())
     }
@@ -128,7 +184,45 @@ impl Repo {
         list.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect()
     }
 
-    pub fn different_files(&self) -> DifferentFiles {
+    pub(crate) fn different_files_with(&self, header: &BranchHeader) -> DifferentFiles {
+        if header.is_unborn() {
+            return DifferentFiles::default();
+        }
+        match header.ahead_behind {
+            None | Some((0, 0)) => DifferentFiles::default(),
+            Some((_, 0)) => DifferentFiles { ahead: self.changed_paths("@{upstream}", "HEAD"), behind: BTreeSet::new() },
+            Some((0, _)) => DifferentFiles { ahead: BTreeSet::new(), behind: self.changed_paths("HEAD", "@{upstream}") },
+            Some((_, _)) => {
+                let Some(base) = self.git().try_run(&["merge-base", "HEAD", "@{upstream}"]).map(|oid| oid.trim().to_string()) else {
+                    return DifferentFiles::default();
+                };
+                let actually_different = self.changed_paths("HEAD", "@{upstream}");
+                let keep = |set: BTreeSet<String>| set.into_iter().filter(|path| actually_different.contains(path)).collect();
+                DifferentFiles { ahead: keep(self.changed_paths(&base, "HEAD")), behind: keep(self.changed_paths(&base, "@{upstream}")) }
+            }
+        }
+    }
+
+    pub(crate) fn remotes(&self) -> Remotes {
+        let mut names = Vec::new();
+        let mut urls = BTreeMap::new();
+        let Some(list) = self.git().try_run(&["remote", "-v"]) else {
+            return Remotes::default();
+        };
+        for line in list.lines().filter(|line| !line.is_empty()) {
+            let Some((name, rest)) = line.split_once('\t') else { continue };
+            if !names.iter().any(|existing: &String| existing == name) {
+                names.push(name.to_string());
+            }
+            if let Some(url) = rest.strip_suffix(" (fetch)") {
+                urls.entry(name.to_string()).or_insert_with(|| url.to_string());
+            }
+        }
+        Remotes { names, urls }
+    }
+
+    #[cfg(test)]
+    pub(super) fn different_files(&self) -> DifferentFiles {
         let Some(head) = self.git().try_run(&["rev-parse", "--verify", "-q", "HEAD"]).map(|oid| oid.trim().to_string()) else {
             return DifferentFiles::default();
         };
@@ -141,7 +235,8 @@ impl Repo {
         DifferentFiles { ahead: keep(self.changed_paths(&base, &head)), behind: keep(self.changed_paths(&base, &remote)) }
     }
 
-    pub fn has_local_commits(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn has_local_commits(&self) -> bool {
         if self.git().head_is_unborn() {
             return false;
         }
@@ -151,7 +246,8 @@ impl Repo {
         self.git().try_run(&["rev-list", "-1", "HEAD", "^@{upstream}"]).is_some_and(|output| !output.trim().is_empty())
     }
 
-    pub fn has_push_and_pull_remote(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn has_push_and_pull_remote(&self) -> bool {
         self.git().try_run(&["remote"]).is_some_and(|list| !list.trim().is_empty())
     }
 

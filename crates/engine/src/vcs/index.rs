@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::status::{FileStatus, GitStatus};
+use super::status::{FileStatus, GitStatus, StatusSnapshot, convert_status};
 use super::{Git, Repo, VcsError, flags, is_within_project_path};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,10 +39,39 @@ pub(crate) fn failure(what: &str, error: VcsError) -> CommitError {
     CommitError(format!("{what}: {detail}"))
 }
 
+pub(crate) fn parse_config_values(git: &Git, pattern: &str, branch: Option<&str>) -> (UserConfig, Option<String>) {
+    let mut user = UserConfig::default();
+    let mut branch_remote = None;
+    let branch_key = branch.map(|name| format!("branch.{name}.remote"));
+    let Some(output) = git.try_run(&["config", "--null", "--get-regexp", pattern]) else {
+        return (user, branch_remote);
+    };
+    for record in output.split('\0').filter(|record| !record.is_empty()) {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        let value = value.trim_end().to_string();
+        if key == "user.name" {
+            user.name = Some(value);
+        } else if key == "user.email" {
+            user.email = Some(value);
+        } else if branch_key.as_deref() == Some(key) {
+            branch_remote = Some(value);
+        }
+    }
+    (user, branch_remote)
+}
+
+pub(crate) fn user_config_of(git: &Git) -> UserConfig {
+    parse_config_values(git, r"^user\.(name|email)$", None).0
+}
+
+pub(crate) fn repo_config_of(git: &Git, branch: Option<&str>) -> (UserConfig, Option<String>) {
+    let pattern = if branch.is_some() { r"^(user\.(name|email)|branch\..*\.remote)$" } else { r"^user\.(name|email)$" };
+    parse_config_values(git, pattern, branch)
+}
+
 impl Repo {
     pub fn user_config(&self) -> UserConfig {
-        let value = |key: &str| self.git().try_run(&["config", "--get", key]).map(|text| text.trim_end().to_string());
-        UserConfig { name: value("user.name"), email: value("user.email") }
+        user_config_of(self.git())
     }
 
     fn is_in_index(&self, path: &str) -> bool {
@@ -172,16 +201,23 @@ impl Repo {
         self.git().run(&args).map(drop)
     }
 
-    pub fn commit_candidates(&self, project_name: &str, amend: bool) -> Result<Vec<(String, u32)>, VcsError> {
+    pub(crate) fn commit_candidates_from(&self, project_name: &str, amend: bool, snapshot: Option<&StatusSnapshot>) -> Result<Vec<(String, u32)>, VcsError> {
         let workdir = format!("{}/", self.workdir().to_string_lossy().replace('\\', "/").trim_end_matches('/'));
         let project_path = format!("{workdir}{}", self.prefix());
-        let mut listed: BTreeMap<String, u32> = BTreeMap::new();
-        for (path, file) in self.file_status("")? {
-            if offered(&workdir, &path, &file, &project_path, project_name) {
-                listed.insert(path, file.flags);
+        let mut bits: BTreeMap<String, u32> = BTreeMap::new();
+        if let Some(snapshot) = snapshot {
+            for (path, flag) in &snapshot.entries {
+                *bits.entry(path.clone()).or_default() |= *flag;
             }
         }
-        if amend && !self.git().head_is_unborn() {
+        let mut listed: BTreeMap<String, u32> = BTreeMap::new();
+        for (path, flag) in bits {
+            let file = FileStatus { path, status: convert_status(flag), flags: flag };
+            if offered(&workdir, &file.path, &file, &project_path, project_name) {
+                listed.insert(file.path, file.flags);
+            }
+        }
+        if amend && snapshot.is_some_and(|snapshot| !snapshot.header.is_unborn()) {
             let args = ["diff-tree", "-r", "-z", "--no-renames", "--root", "--no-commit-id", "--name-status", "HEAD"];
             let output = self.git().run(&args)?;
             let fields: Vec<&str> = output.split('\0').filter(|field| !field.is_empty()).collect();
@@ -198,6 +234,11 @@ impl Repo {
             }
         }
         Ok(listed.into_iter().collect())
+    }
+
+    pub fn commit_candidates(&self, project_name: &str, amend: bool) -> Result<Vec<(String, u32)>, VcsError> {
+        let snapshot = self.status_snapshot(self.prefix(), true)?;
+        self.commit_candidates_from(project_name, amend, snapshot.as_ref())
     }
 }
 

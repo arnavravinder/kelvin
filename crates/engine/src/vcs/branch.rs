@@ -29,6 +29,15 @@ pub struct BranchData {
     pub is_remote: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BranchListing {
+    pub all: BTreeMap<String, BranchData>,
+    pub names: Vec<String>,
+    pub current: Option<String>,
+    pub current_remote: Option<String>,
+    pub head_message: Option<String>,
+}
+
 fn detail(error: &VcsError) -> String {
     match error {
         VcsError::Git { message, .. } => message.clone(),
@@ -45,28 +54,44 @@ impl Repo {
         Some(full.trim().to_string()).filter(|full| !full.is_empty())
     }
 
-    pub fn switch_branches(&self) -> BTreeMap<String, BranchData> {
-        let format = "--format=%(refname)%00%(symref)%00%(objecttype)%00%(committerdate:unix)%00%(contents)%00";
+    pub(crate) fn list_branches(&self) -> BranchListing {
+        let format = "--format=%(refname)%00%(symref)%00%(objecttype)%00%(committerdate:unix)%00%(HEAD)%00%(upstream:remotename)%00%(contents)%00";
         let Some(list) = self.git().try_run(&["for-each-ref", format, "refs/heads", "refs/remotes"]) else {
-            return BTreeMap::new();
+            return BranchListing::default();
         };
         let fields: Vec<&str> = list.split('\0').collect();
-        fields
-            .chunks_exact(5)
-            .filter_map(|record| {
-                if !record[1].is_empty() || record[2] != "commit" {
-                    return None;
+        let mut all = BTreeMap::new();
+        let mut current = None;
+        let mut current_remote = None;
+        let mut head_message = None;
+        let mut by_time: BTreeMap<i64, String> = BTreeMap::new();
+        for record in fields.chunks_exact(7) {
+            let reference = record[0].trim_start_matches(['\r', '\n']);
+            if let Some(name) = reference.strip_prefix("refs/heads/") {
+                if let Ok(time) = record[3].parse::<i64>() {
+                    if record[4] == "*" {
+                        current = Some(name.to_string());
+                    } else {
+                        by_time.entry(time).or_insert_with(|| name.to_string());
+                    }
                 }
-                let reference = record[0].trim_start_matches(['\r', '\n']);
+                if record[4] == "*" {
+                    current_remote = (!record[5].is_empty()).then(|| record[5].to_string());
+                    head_message = Some(record[6].trim_end_matches('\n').to_string());
+                }
+            }
+            if record[1].is_empty() && record[2] == "commit" {
                 let (name, is_remote) = match (reference.strip_prefix("refs/heads/"), reference.strip_prefix("refs/remotes/")) {
                     (Some(name), _) => (name, false),
                     (None, Some(name)) => (name, true),
-                    (None, None) => return None,
+                    (None, None) => continue,
                 };
-                let data = BranchData { commit_string: record[4].to_string(), last_updated: record[3].parse().unwrap_or(0), is_remote };
-                Some((name.to_string(), data))
-            })
-            .collect()
+                let data = BranchData { commit_string: record[6].to_string(), last_updated: record[3].parse().unwrap_or(0), is_remote };
+                all.insert(name.to_string(), data);
+            }
+        }
+        let names = current.iter().cloned().chain(by_time.into_values().rev()).collect();
+        BranchListing { all, names, current, current_remote, head_message }
     }
 
     pub fn branch_exists(&self, name: &str) -> bool {

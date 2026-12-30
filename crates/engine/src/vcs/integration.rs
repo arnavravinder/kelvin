@@ -8,14 +8,6 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::project::local_settings::LocalSettings;
-use crate::project::user_settings_dir;
-use crate::settings::common_settings::new_common_settings;
-
-pub fn git_enabled() -> bool {
-    let mut common = new_common_settings();
-    let _ = common.load_from_file(user_settings_dir().as_deref());
-    common.values.git_enable_git
-}
 
 fn local_settings_file(dir: &std::path::Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.kicad_prl"))
