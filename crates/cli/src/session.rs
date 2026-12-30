@@ -29,8 +29,14 @@ pub(crate) use remote::{Remote, forward, observed, prefetch};
 
 const RUN: u64 = 1;
 
+struct PendingOpen {
+    path: PathBuf,
+    handle: std::thread::JoinHandle<Result<(Engine, Recovery), String>>,
+}
+
 pub struct Session {
     pub(crate) engine: Option<Engine>,
+    pending_open: Option<PendingOpen>,
     pub(crate) views: Views,
     docs: std::cell::OnceCell<Vec<Doc>>,
     pub(crate) local_tools: std::cell::OnceCell<Vec<Tool<Session>>>,
@@ -65,7 +71,7 @@ impl Session {
         if let Some(engine) = &mut engine {
             engine.set_agent_run(Some(RUN));
         }
-        Session { engine, views: Views::default(), docs: Default::default(), local_tools: Default::default(), plugins: Default::default(), keys: kelvin_ax::do_keys::Keys::local(), access: Default::default(), opened: None, claim: None, syntax: Syntax::Mcp, late_note: None, run_job: Default::default(), recovery: Default::default(), checked: None, crew: None }
+        Session { engine, pending_open: None, views: Views::default(), docs: Default::default(), local_tools: Default::default(), plugins: Default::default(), keys: kelvin_ax::do_keys::Keys::local(), access: Default::default(), opened: None, claim: None, syntax: Syntax::Mcp, late_note: None, run_job: Default::default(), recovery: Default::default(), checked: None, crew: None }
     }
 
     pub(crate) fn for_project(engine: Option<Engine>, project: Option<&str>) -> Session {
@@ -77,6 +83,7 @@ impl Session {
         if let Some(left) = &self.engine {
             self.recovery.leave(left);
         }
+        self.pending_open = None;
         self.recovery = Recovery::of(&engine);
         engine.set_run_job(self.run_job.clone());
         engine.set_agent_run(Some(RUN));
@@ -85,6 +92,19 @@ impl Session {
         self.views = Views::default();
         self.plugins.reset_project();
         self.keys.leave_project();
+    }
+
+    fn finish_open(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_open.take() else {
+            return Ok(());
+        };
+        let (mut engine, recovery) = pending.handle.join().map_err(|_| "the project open failed unexpectedly".to_owned())??;
+        engine.set_run_job(self.run_job.clone());
+        engine.set_agent_run(Some(RUN));
+        self.recovery = recovery;
+        self.engine = Some(engine);
+        self.opened = Some(pending.path);
+        Ok(())
     }
 
     pub(crate) fn open_claimed(&mut self, path: Option<PathBuf>, open: impl FnOnce() -> Result<(Engine, ax::Reply), String>) -> Result<ax::Reply, String> {
@@ -174,6 +194,27 @@ pub fn serve(project: Option<&str>, full_tools: bool, level: Level, source: &str
     exit_code(serve_project(project, full_tools, level, source, task, member))
 }
 
+fn openable_project(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    matches!(ext, "kicad_pro" | "kicad_sch" | "kicad_pcb" | "kicad_wks")
+        && (path.is_file() || (ext != "kicad_wks" && path.with_extension("kicad_pro").is_file()))
+}
+
+fn project_dir(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Some(normalized.parent().unwrap_or(Path::new("")).to_path_buf())
+}
+
 fn serve_project(project: Option<&str>, full_tools: bool, level: Level, source: &str, task: Option<kelvin_ax::access::Job>, member: Option<(PathBuf, Caller)>) -> Result<(), String> {
     let member = member.map(|(dir, caller)| Journal::open(&dir).map(|journal| InCrew { journal, caller, dir, told: None }).map_err(|error| error.to_string())).transpose()?;
     let _runner = member.as_ref().filter(|member| member.caller.attempt.is_none()).and_then(external_runner);
@@ -192,16 +233,31 @@ fn serve_project(project: Option<&str>, full_tools: bool, level: Level, source: 
     let path = project.map(|project| ax::design_file(Path::new(project)).unwrap_or_else(|| project.into()));
     let access = Session { access: Access::new(level).for_job(task), ..Session::new(None) }.entering(path.as_deref())?;
     let claim = path.as_deref().map(claim::take).transpose()?;
-    let engine = path.as_deref().map(Engine::open).transpose().map_err(|error| error.to_string())?;
-    if task.is_some() && let Some(engine) = &engine {
-        check_task_documents(engine)?;
-    }
-    if !full_tools && let Some(engine) = &engine {
-        engine.ax().prepare_check();
-    }
-    let recovery = engine.as_ref().map(Recovery::of).unwrap_or_default();
-    let mut session = Session::for_project(engine, project);
-    session.recovery = recovery;
+    let pending_open = if let Some(path) = path.as_ref() {
+        if !openable_project(path) {
+            Engine::open(path).map_err(|error| error.to_string())?;
+            None
+        } else {
+            let open_path = path.clone();
+            let is_task = task.is_some();
+            let handle = std::thread::Builder::new()
+                .name("kelvin-mcp-open".into())
+                .spawn(move || {
+                    let engine = Engine::open(&open_path).map_err(|error| error.to_string())?;
+                    if is_task {
+                        check_task_documents(&engine)?;
+                    }
+                    let recovery = Recovery::of(&engine);
+                    Ok((engine, recovery))
+                })
+                .map_err(|error| error.to_string())?;
+            Some(PendingOpen { path: path.clone(), handle })
+        }
+    } else {
+        None
+    };
+    let mut session = Session::for_project(None, project);
+    session.pending_open = pending_open;
     session.claim = claim;
     session.access = access;
     session.plugins.job = task;
@@ -214,7 +270,8 @@ fn serve_project(project: Option<&str>, full_tools: bool, level: Level, source: 
         }
     }
     let stdin = std::io::stdin();
-    let instructions = if bare_instructions() { String::new() } else if full_tools || legacy_surface() { codemode::INSTRUCTIONS.to_owned() } else { do_tool::instructions(false) + &start_folder(session.engine.as_ref().map_or(Path::new("."), |engine| &engine.design().dir)) };
+    let start = path.as_deref().and_then(project_dir);
+    let instructions = if bare_instructions() { String::new() } else if full_tools || legacy_surface() { codemode::INSTRUCTIONS.to_owned() } else { do_tool::instructions(false) + &start_folder(start.as_deref().unwrap_or(Path::new("."))) };
     let source = if level != session.access.level() { "project restriction" } else { source };
     let mut instructions = announce(instructions, session.access.level(), source, false);
     if let Some(job) = task {
@@ -306,12 +363,22 @@ pub(crate) fn agent_tools() -> Vec<Tool<Session>> {
 }
 
 pub(crate) fn agent_call(session: &mut Session, tool: &str, mut args: Value) -> Result<ToolOutput, String> {
+    if session.run_job.discarded() {
+        return Err("cancelled".to_owned());
+    }
     if tool == "save" {
         args["author"] = Value::String(codemode::agent_name());
     }
     session.admit(tool, &mut args)?;
     let _held = if tool == "save" { session.hold_crew()? } else { None };
-    ax::call(session.engine.as_mut(), &mut session.views, if tool == "search" { session.docs.get_or_init(codemode::docs) } else { &[] }, tool, args, session.syntax).map(output_of)
+    if let Some(engine) = &mut session.engine {
+        engine.set_interrupt(Some(session.run_job.reporter()));
+    }
+    let result = ax::call(session.engine.as_mut(), &mut session.views, if tool == "search" { session.docs.get_or_init(codemode::docs) } else { &[] }, tool, args, session.syntax);
+    if let Some(engine) = &mut session.engine {
+        engine.set_interrupt(None);
+    }
+    result.map(output_of)
 }
 
 pub(crate) fn agent_open(session: &mut Session, _: &str, args: Value) -> Result<ToolOutput, String> {
@@ -356,6 +423,7 @@ fn attached_note(tool: &str) -> &'static str {
 impl mcp::Recover for Session {
     fn recover(&mut self) {
         self.engine = None;
+        self.pending_open = None;
         self.opened = None;
         self.claim = None;
         self.views = Views::default();
@@ -364,8 +432,25 @@ impl mcp::Recover for Session {
         self.late_note = None;
     }
 
+    fn prepare_tool(&mut self, tool: &str) -> Result<(), String> {
+        if tool == "search" {
+            return Ok(());
+        }
+        self.finish_open()
+    }
+
+    fn canceller(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let stop = self.plugins.stop.clone();
+        let job = self.run_job.clone();
+        Some(Arc::new(move || {
+            job.discard();
+            stop.stop();
+        }))
+    }
+
     fn begin_call(&mut self) -> Arc<Job> {
         self.run_job = Default::default();
+        self.plugins.stop = Default::default();
         if let Some(engine) = &mut self.engine {
             engine.set_run_job(self.run_job.clone());
         }
