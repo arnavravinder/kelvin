@@ -318,10 +318,17 @@ pub(super) fn remove_islands_outside_board(board: &Board, zones: &[u32], state: 
             area.holds_under_half(test_poly, memo)
         })
         .collect();
+    let mut pruned: HashMap<FillKey, (i32, Vec<i32>)> = HashMap::new();
     for (&(k, jj), delete) in tests.iter().zip(outside) {
         if delete {
-            state.fills.get_mut(&keys[k].0).expect("a listed fill exists").delete_polygon(jj);
+            let key = keys[k].0;
+            let fill = state.fills.get_mut(&key).expect("a listed fill exists");
+            pruned.entry(key).or_insert_with(|| (fill.outline_count(), Vec::new())).1.push(jj);
+            fill.delete_polygon(jj);
         }
+    }
+    for ((z, layer), (before_count, deleted)) in pruned {
+        super::super::connectivity::algo::prune_zone_fill_triangulation_outlines(board, z, layer, before_count, &deleted);
     }
 }
 

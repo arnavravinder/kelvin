@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,6 +15,134 @@ static SLOT_ADDED: Condvar = Condvar::new();
 
 const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(60);
 const TOTAL_BUDGET_BYTES: usize = DEFAULT_BUDGET_BYTES;
+const EPHEMERAL_BUDGET_BYTES: usize = 64 << 20;
+const HEAVY_PERMITS: usize = 3;
+
+pub(super) fn ephemeral() -> Arc<Memo> {
+    Arc::new(Memo::new(EPHEMERAL_BUDGET_BYTES, DEFAULT_MIN_VERTICES))
+}
+
+pub(super) struct HeavyGate {
+    state: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Default for HeavyGate {
+    fn default() -> HeavyGate {
+        HeavyGate { state: Mutex::new(0), changed: Condvar::new() }
+    }
+}
+
+pub(super) struct HeavyPermit<'a> {
+    gate: &'a HeavyGate,
+    count: usize,
+}
+
+impl Drop for HeavyPermit<'_> {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let mut used = self.gate.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *used = used.saturating_sub(self.count);
+        drop(used);
+        self.gate.changed.notify_all();
+    }
+}
+
+impl HeavyGate {
+    pub(super) fn acquire(&self, count: usize) -> HeavyPermit<'_> {
+        if count == 0 {
+            return HeavyPermit { gate: self, count: 0 };
+        }
+        let need = count.min(HEAVY_PERMITS);
+        let mut used = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *used > 0 && *used + need > HEAVY_PERMITS {
+            used = self.changed.wait(used).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *used += need;
+        HeavyPermit { gate: self, count: need }
+    }
+
+    pub(super) fn acquire_if(&self, heavy: bool) -> HeavyPermit<'_> {
+        self.acquire(usize::from(heavy))
+    }
+}
+
+struct FlightEntry<V> {
+    result: Option<V>,
+    done: bool,
+}
+
+pub(super) struct Flight<V> {
+    map: Mutex<HashMap<Digest, Arc<(Mutex<FlightEntry<V>>, Condvar)>>>,
+}
+
+impl<V> Default for Flight<V> {
+    fn default() -> Flight<V> {
+        Flight { map: Mutex::new(HashMap::new()) }
+    }
+}
+
+struct FlightGuard<'a, V> {
+    flight: &'a Flight<V>,
+    key: Digest,
+    slot: Arc<(Mutex<FlightEntry<V>>, Condvar)>,
+    finished: bool,
+}
+
+impl<V> Drop for FlightGuard<'_, V> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.flight.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+            let mut entry = self.slot.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            entry.done = true;
+            drop(entry);
+            self.slot.1.notify_all();
+        }
+    }
+}
+
+impl<V: Clone> Flight<V> {
+    pub(super) fn run(&self, key: Digest, compute: impl FnOnce() -> V) -> V {
+        let (slot, leader) = {
+            let mut map = self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = map.get(&key) {
+                (existing.clone(), false)
+            } else {
+                let slot = Arc::new((Mutex::new(FlightEntry { result: None, done: false }), Condvar::new()));
+                map.insert(key, slot.clone());
+                (slot, true)
+            }
+        };
+        if leader {
+            let mut guard = FlightGuard { flight: self, key, slot: slot.clone(), finished: false };
+            let value = compute();
+            {
+                let mut entry = slot.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                entry.result = Some(value.clone());
+                entry.done = true;
+            }
+            guard.finished = true;
+            self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&key);
+            slot.1.notify_all();
+            return value;
+        }
+        drop(compute);
+        let mut entry = slot.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !entry.done {
+            entry = slot.1.wait(entry).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        entry.result.clone().expect("coalesced zone fill task panicked")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FillFlight {
+    pub(super) polys: Flight<Arc<ShapePolySet>>,
+    pub(super) jobs: Flight<Arc<JobResult>>,
+    pub(super) triangulations: Flight<()>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
@@ -176,15 +305,10 @@ pub fn get_job(memo: Option<&Memo>, key: Digest) -> Option<Arc<JobResult>> {
     memo?.get::<JobResult>(key)
 }
 
-pub fn put_job(memo: Option<&Memo>, key: Digest, result: &JobResult, cost: Duration) {
+pub(super) fn put_job_arc(memo: Option<&Memo>, key: Digest, result: Arc<JobResult>, cost: Duration) {
     let Some(memo) = memo else { return };
-    let stored = JobResult {
-        fill: result.fill.clone_drop_triangulation(),
-        pre_knockout_fill: result.pre_knockout_fill.as_ref().map(ShapePolySet::clone_drop_triangulation),
-        same_net_apron: result.same_net_apron.as_ref().map(ShapePolySet::clone_drop_triangulation),
-    };
-    let bytes = stored.fill.heap_bytes() + heap(&stored.pre_knockout_fill) + heap(&stored.same_net_apron);
-    memo.put(key, stored, bytes, cost);
+    let bytes = result.fill.heap_bytes() + heap(&result.pre_knockout_fill) + heap(&result.same_net_apron);
+    memo.put_arc(key, result, bytes, cost);
 }
 
 pub fn get_refill(memo: Option<&Memo>, key: Digest) -> Option<Arc<RefillResult>> {
@@ -199,7 +323,7 @@ pub fn put_refill(memo: Option<&Memo>, key: Digest, fill: &ShapePolySet, cost: D
     }
 }
 
-pub fn simplify(memo: Option<&Memo>, poly: &mut ShapePolySet) {
+pub(super) fn simplify_coalesced(memo: Option<&Memo>, flight: &FillFlight, poly: &mut ShapePolySet) {
     let Some(key) = memo.and_then(|memo| memo.poly_key(1, &[poly], &[])) else {
         poly.simplify();
         return;
@@ -208,23 +332,48 @@ pub fn simplify(memo: Option<&Memo>, poly: &mut ShapePolySet) {
         *poly = done.clone_drop_triangulation();
         return;
     }
-    let started = Instant::now();
-    poly.simplify();
-    put_poly(memo, key, poly, started.elapsed());
+    let work = std::mem::take(poly);
+    let done = flight.polys.run(key, || {
+        if let Some(done) = get_poly(memo, key) {
+            return done;
+        }
+        let started = Instant::now();
+        let mut work = work;
+        work.simplify();
+        let arc = Arc::new(work.clone_drop_triangulation());
+        if let Some(memo) = memo {
+            let bytes = arc.heap_bytes();
+            memo.put_arc(key, arc.clone(), bytes, started.elapsed());
+        }
+        arc
+    });
+    *poly = done.clone_drop_triangulation();
 }
 
-pub fn inflate_round(memo: Option<&Memo>, source: &ShapePolySet, amount: i32, max_error: i32) -> ShapePolySet {
-    let key = memo.and_then(|memo| memo.poly_key(4, &[source], &[i64::from(amount), i64::from(max_error)]));
-    if let Some(done) = key.and_then(|key| get_poly(memo, key)) {
+pub(super) fn inflate_round_coalesced(memo: Option<&Memo>, flight: &FillFlight, source: &ShapePolySet, amount: i32, max_error: i32) -> ShapePolySet {
+    let Some(key) = memo.and_then(|memo| memo.poly_key(4, &[source], &[i64::from(amount), i64::from(max_error)])) else {
+        let mut inflated = source.clone();
+        inflated.inflate(amount, crate::geom::corner_strategy::CornerStrategy::RoundAllCorners, max_error, false);
+        return inflated;
+    };
+    if let Some(done) = get_poly(memo, key) {
         return done.clone_drop_triangulation();
     }
-    let started = Instant::now();
-    let mut inflated = source.clone();
-    inflated.inflate(amount, crate::geom::corner_strategy::CornerStrategy::RoundAllCorners, max_error, false);
-    if let Some(key) = key {
-        put_poly(memo, key, &inflated, started.elapsed());
-    }
-    inflated
+    let done = flight.polys.run(key, || {
+        if let Some(done) = get_poly(memo, key) {
+            return done;
+        }
+        let started = Instant::now();
+        let mut inflated = source.clone_drop_triangulation();
+        inflated.inflate(amount, crate::geom::corner_strategy::CornerStrategy::RoundAllCorners, max_error, false);
+        let arc = Arc::new(inflated);
+        if let Some(memo) = memo {
+            let bytes = arc.heap_bytes();
+            memo.put_arc(key, arc.clone(), bytes, started.elapsed());
+        }
+        arc
+    });
+    done.clone_drop_triangulation()
 }
 
 pub fn inflate_with_linked_holes(memo: Option<&Memo>, poly: &mut ShapePolySet, amount: i32, max_error: i32) {
@@ -238,4 +387,38 @@ pub fn inflate_with_linked_holes(memo: Option<&Memo>, poly: &mut ShapePolySet, a
     if let Some(key) = key {
         put_poly(memo, key, poly, started.elapsed());
     }
+}
+
+pub(super) fn inflate_with_linked_holes_coalesced(memo: Option<&Memo>, flight: &FillFlight, poly: &mut ShapePolySet, amount: i32, max_error: i32) {
+    let Some(key) = memo.and_then(|memo| memo.poly_key(6, &[poly], &[i64::from(amount), i64::from(max_error)])) else {
+        poly.inflate_with_linked_holes(amount, crate::geom::corner_strategy::CornerStrategy::RoundAllCorners, max_error);
+        return;
+    };
+    if let Some(done) = get_poly(memo, key) {
+        *poly = done.clone_drop_triangulation();
+        return;
+    }
+    let work = std::mem::take(poly);
+    let done = flight.polys.run(key, || {
+        if let Some(done) = get_poly(memo, key) {
+            return done;
+        }
+        let started = Instant::now();
+        let mut work = work;
+        work.inflate_with_linked_holes(amount, crate::geom::corner_strategy::CornerStrategy::RoundAllCorners, max_error);
+        let arc = Arc::new(work.clone_drop_triangulation());
+        if let Some(memo) = memo {
+            let bytes = arc.heap_bytes();
+            memo.put_arc(key, arc.clone(), bytes, started.elapsed());
+        }
+        arc
+    });
+    *poly = done.clone_drop_triangulation();
+}
+
+pub(super) fn triangulation_key(zone: usize, fill: &ShapePolySet) -> Digest {
+    let mut hasher = crate::geom::memo::Hasher::new(0x7472_6961_6E67_0001);
+    hasher.word(zone as u64);
+    let _ = hasher.poly(fill);
+    hasher.finish()
 }

@@ -32,6 +32,8 @@ impl ClipperBuffers {
     }
 
     fn convert_polys(&mut self, polys: &[Polygon]) -> Paths64 {
+        let total: usize = polys.iter().flatten().map(|chain| chain.point_count() as usize).sum();
+        self.z_values.reserve(total);
         polys.iter().flat_map(|poly| self.convert_polygon(poly)).collect()
     }
 }
@@ -81,14 +83,15 @@ fn execute_offset(mut c: ClipperOffset<'_>, amount: i32, circle_seg_count: i32, 
     let mut tree = PolyTree64::new();
     if simplify {
         let mut paths = Paths64::new();
-        c.execute(f64::from(amount), &mut paths);
+        c.into_execute(f64::from(amount), &mut paths);
         let mut c2 = Clipper64::new();
         c2.set_preserve_collinear(false);
         c2.set_reverse_solution(false);
         c2.add_subject(&paths);
-        c2.execute_tree(ClipType::Union, FillRule::Positive, &mut tree, &mut Paths64::new());
+        drop(paths);
+        c2.into_execute_tree(ClipType::Union, FillRule::Positive, &mut tree, &mut Paths64::new());
     } else {
-        c.execute_tree(f64::from(amount), &mut tree);
+        c.into_execute_tree(f64::from(amount), &mut tree);
     }
     tree
 }
@@ -119,7 +122,12 @@ impl ShapePolySet {
 
     fn boolean_op_named(&mut self, name: &'static str, clip_type: ClipType, other_shape: &ShapePolySet) {
         let probe = op_trace::start(name, || (self.total_vertices() + other_shape.total_vertices()) as u64);
-        let (tree, buffers) = boolean_op_tree(clip_type, self, other_shape);
+        let mut buffers = ClipperBuffers::new();
+        let polys = std::mem::take(&mut self.polys);
+        let paths = buffers.convert_polys(&polys);
+        drop(polys);
+        let clips = buffers.convert_polys(&other_shape.polys);
+        let (tree, buffers) = boolean_op_tree_paths(clip_type, paths, clips, buffers);
         self.import_tree(&tree, &buffers);
         if let Some(probe) = probe {
             probe.finish(self.total_vertices() as u64);
@@ -186,11 +194,13 @@ impl ShapePolySet {
         let mut c = ClipperOffset::default();
         #[cfg(feature = "kernel-oracle")]
         let mut shadow_inputs = Vec::new();
-        for poly in &self.polys {
-            let paths = buffers.convert_polygon(poly);
+        buffers.z_values.reserve(self.total_vertices() as usize);
+        for poly in std::mem::take(&mut self.polys) {
+            let paths = buffers.convert_polygon(&poly);
+            drop(poly);
             #[cfg(feature = "kernel-oracle")]
             shadow_inputs.push((crate::geom::kernel_diff::neutral_from_shipped(&paths), crate::geom::kernel_diff::join_index(join_type), crate::geom::kernel_diff::end_index(EndType::Polygon)));
-            c.add_paths(&paths, join_type, EndType::Polygon);
+            c.add_paths_owned(paths, join_type, EndType::Polygon);
         }
         let tree = execute_offset(c, amount, circle_seg_count, miter_limit, simplify);
         #[cfg(feature = "kernel-oracle")]
@@ -378,6 +388,10 @@ fn boolean_op_tree(clip_type: ClipType, shape: &ShapePolySet, other_shape: &Shap
     let mut buffers = ClipperBuffers::new();
     let paths = buffers.convert_polys(&shape.polys);
     let clips = buffers.convert_polys(&other_shape.polys);
+    boolean_op_tree_paths(clip_type, paths, clips, buffers)
+}
+
+fn boolean_op_tree_paths(clip_type: ClipType, paths: Paths64, clips: Paths64, mut buffers: ClipperBuffers) -> (PolyTree64, ClipperBuffers) {
     let mut solution = PolyTree64::new();
     #[cfg(feature = "kernel-oracle")]
     let z_before = crate::geom::kernel_diff::enabled().then(|| buffers.z_values.clone());
@@ -386,10 +400,12 @@ fn boolean_op_tree(clip_type: ClipType, shape: &ShapePolySet, other_shape: &Shap
         let mut c = Clipper64::new();
         c.add_subject(&paths);
         c.add_clip(&clips);
+        #[cfg(not(feature = "kernel-oracle"))]
+        drop((paths, clips));
         c.set_z_callback(Some(Box::new(move |e1bot, e1top, e2bot, e2top, pt| {
             intersection_z_value(z_values, e1bot, e1top, e2bot, e2top, pt)
         })));
-        c.execute_tree(clip_type, FillRule::NonZero, &mut solution, &mut Paths64::new())
+        c.into_execute_tree(clip_type, FillRule::NonZero, &mut solution, &mut Paths64::new())
     };
     #[cfg(feature = "kernel-oracle")]
     if let Some(z_before) = z_before {

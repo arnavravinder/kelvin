@@ -153,15 +153,15 @@ impl ShapeLineChain {
         z_value_buffer: &mut Vec<ClipperZValue>,
         arc_buffer: &mut Vec<ShapeArc>,
     ) -> Path64 {
-        let orientation = self.area(false) >= 0.0;
         let shape_offset = arc_buffer.len() as isize;
-        let input = if orientation != required_orientation { self.reverse() } else { self.clone() };
-        let mut c_path = Path64::with_capacity(input.point_count() as usize);
-        for i in 0..input.point_count() {
+        let input = if (self.area(false) >= 0.0) != required_orientation { std::borrow::Cow::Owned(self.reverse()) } else { std::borrow::Cow::Borrowed(self) };
+        let count = input.point_count();
+        z_value_buffer.reserve(count as usize);
+        let mut c_path = Path64::with_capacity(count as usize);
+        for i in 0..count {
             let vertex = input.cpoint(i);
-            let z_value = ClipperZValue::new(input.shapes[i as usize], shape_offset);
             let z_value_ptr = z_value_buffer.len();
-            z_value_buffer.push(z_value);
+            z_value_buffer.push(ClipperZValue::new(input.shapes[i as usize], shape_offset));
             c_path.push(Point64::new_z(i64::from(vertex.x), i64::from(vertex.y), z_value_ptr as i64));
         }
         arc_buffer.extend(input.arcs.iter().cloned());

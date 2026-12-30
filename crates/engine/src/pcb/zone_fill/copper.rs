@@ -64,7 +64,7 @@ fn pad_knockout_key(pad: &Pad, layer: PcbLayerId) -> Option<PadKnockoutKey> {
     Some((pad.pos, effective_size, shape.shape as i32, pad.padstack.orientation.degrees().to_bits(), pad.net))
 }
 
-fn track_knockout_key(start: V2, end: V2, width: i32) -> TrackKnockoutKey {
+pub(super) fn track_knockout_key(start: V2, end: V2, width: i32) -> TrackKnockoutKey {
     if start.x < end.x || (start.x == end.x && start.y <= end.y) {
         (start, end, width)
     } else {
@@ -132,6 +132,11 @@ struct Connections {
 
 impl Filler<'_> {
     pub(super) fn eval_rules_for_items(&self, ty: DrcConstraintType, a: ItemId, b: ItemId, layer: PcbLayerId) -> i32 {
+        if matches!(ty, DrcConstraintType::PhysicalClearance | DrcConstraintType::PhysicalHoleClearance)
+            && !self.engine.has_rules_for_constraint_type(ty)
+        {
+            return -1;
+        }
         let constraint = self.engine.eval_rules(self.expr, ty, Some(a), Some(b), layer);
         if constraint.is_null() { -1 } else { constraint.value.min() }
     }
@@ -140,14 +145,19 @@ impl Filler<'_> {
         self.engine.eval_rules(self.expr, ty, Some(a), Some(b), layer).value.min()
     }
 
-    fn fill_collides_with_flashed_pad(&self, fill: &ShapePolySet, item: ItemId, pad: &Pad, layer: PcbLayerId) -> bool {
+    fn fill_collides_with_flashed_pad(&self, fill: &mut ShapePolySet, item: ItemId, pad: &Pad, layer: PcbLayerId) -> bool {
         let ItemId::Pad { footprint, pad: index } = item else { unreachable!("a pad item names a pad") };
         let shapes = self.expr.pad_shapes(footprint, index);
         match pad.effective_shape(shapes, layer, true, self.board()) {
             PadEffectiveShape::Null => fill.collide_shape(ShapeRef::Null, 0, None, None),
             PadEffectiveShape::Hole(hole) => fill.collide_shape(ShapeRef::Segment(&hole), 0, None, None),
             PadEffectiveShape::Circle(circle) => fill.collide_shape(ShapeRef::Circle(&circle), 0, None, None),
-            PadEffectiveShape::Layer(l) => fill.collide_shape(ShapeRef::Compound(&shapes.layers[&l]), 0, None, None),
+            PadEffectiveShape::Layer(l) => {
+                if !fill.is_triangulation_up_to_date() {
+                    fill.cache_triangulation_with(false, false, crate::geom::shape_poly_set::Threads::Caller);
+                }
+                fill.collide_shape(ShapeRef::Compound(&shapes.layers[&l]), 0, None, None)
+            }
         }
     }
 
@@ -159,67 +169,74 @@ impl Filler<'_> {
         let mut holes = ShapePolySet::new();
         let mut processed_pads: HashSet<PadKnockoutKey> = HashSet::new();
         let mut processed_vias: HashSet<ViaKnockoutKey> = HashSet::new();
-        for (f, fp) in (0..).zip(board.footprints.iter()) {
-            for (p, pad) in (0..).zip(fp.pads.iter()) {
-                let item = ItemId::Pad { footprint: f, pad: p };
-                let npth_with_hole = pad.attribute == PadAttrib::Npth && pad.padstack.drill.size.x > 0;
-                if !pad.is_on_layer(layer) && !npth_with_hole {
+        let pad_ids: Vec<(u32, u32)> = match self.index {
+            Some(index) => index.pads_in(layer, &info.bbox, i64::from(self.state.worst_clearance)),
+            None => (0u32..).zip(board.footprints.iter()).flat_map(|(f, fp)| (0u32..fp.pads.len() as u32).map(move |p| (f, p))).collect(),
+        };
+        for (f, p) in pad_ids {
+            let pad = &board.footprints[f as usize].pads[p as usize];
+            let item = ItemId::Pad { footprint: f, pad: p };
+            let npth_with_hole = pad.attribute == PadAttrib::Npth && pad.padstack.drill.size.x > 0;
+            if !pad.is_on_layer(layer) && !npth_with_hole {
+                continue;
+            }
+            if !self.item_bbox(item).inflated_by(self.state.worst_clearance).intersects(&info.bbox) {
+                continue;
+            }
+            if let Some(key) = pad_knockout_key(pad, layer) {
+                if !processed_pads.insert(key) {
                     continue;
                 }
-                if !self.item_bbox(item).inflated_by(self.state.worst_clearance).intersects(&info.bbox) {
-                    continue;
-                }
-                if let Some(key) = pad_knockout_key(pad, layer) {
-                    if !processed_pads.insert(key) {
-                        continue;
+            }
+            let mut no_connection = pad.net != z.net;
+            if !z.is_teardrop_area() && (z.net == 0 || pad.zone_layer_override(layer) == ZoneLayerOverride::ForceNoZoneConnection) {
+                no_connection = true;
+            }
+            if pad.is_backdrilled_or_post_machined(layer, board) {
+                no_connection = true;
+            }
+            if no_connection {
+                connections.no_connection_pads.push(item);
+                continue;
+            }
+            let mut connection = if z.is_teardrop_area() && !hatch {
+                ZoneConnection::Full
+            } else {
+                self.engine.eval_zone_connection(self.expr, item, info.item, layer).zone_connection
+            };
+            if connection == ZoneConnection::Thermal && !pad_can_flash_layer(pad, layer) {
+                connection = ZoneConnection::None;
+            }
+            match connection {
+                ZoneConnection::Thermal => {
+                    if self.fill_collides_with_flashed_pad(fill, item, pad, layer) {
+                        let gap = self.eval_min(DrcConstraintType::ThermalReliefGap, item, info.item, layer);
+                        connections.thermal.push(item);
+                        self.add_item_knockout(item, layer, gap, &mut holes);
                     }
                 }
-                let mut no_connection = pad.net != z.net;
-                if !z.is_teardrop_area() && (z.net == 0 || pad.zone_layer_override(layer) == ZoneLayerOverride::ForceNoZoneConnection) {
-                    no_connection = true;
-                }
-                if pad.is_backdrilled_or_post_machined(layer, board) {
-                    no_connection = true;
-                }
-                if no_connection {
-                    connections.no_connection_pads.push(item);
-                    continue;
-                }
-                let mut connection = if z.is_teardrop_area() && !hatch {
-                    ZoneConnection::Full
-                } else {
-                    self.engine.eval_zone_connection(self.expr, item, info.item, layer).zone_connection
-                };
-                if connection == ZoneConnection::Thermal && !pad_can_flash_layer(pad, layer) {
-                    connection = ZoneConnection::None;
-                }
-                match connection {
-                    ZoneConnection::Thermal => {
-                        if self.fill_collides_with_flashed_pad(fill, item, pad, layer) {
-                            let gap = self.eval_min(DrcConstraintType::ThermalReliefGap, item, info.item, layer);
-                            connections.thermal.push(item);
-                            self.add_item_knockout(item, layer, gap, &mut holes);
-                        }
+                ZoneConnection::None if hatch => connections.no_connection_pads.push(item),
+                ZoneConnection::None => {
+                    let physical = self.eval_min(DrcConstraintType::PhysicalClearance, item, info.item, layer);
+                    let pad_clearance = if physical > z.clearance { physical } else { z.clearance };
+                    if flash_layer(self.expr, item, layer) {
+                        self.add_item_knockout(item, layer, pad_clearance, &mut holes);
+                    } else if pad.padstack.drill.size.x > 0 {
+                        let hole = self.eval_min(DrcConstraintType::PhysicalHoleClearance, item, info.item, layer);
+                        let hole_clearance = if hole > pad_clearance { hole } else { pad_clearance };
+                        transform_hole_to_polygon(pad, &mut holes, hole_clearance, self.max_error, ErrorLoc::Outside);
                     }
-                    ZoneConnection::None if hatch => connections.no_connection_pads.push(item),
-                    ZoneConnection::None => {
-                        let physical = self.eval_min(DrcConstraintType::PhysicalClearance, item, info.item, layer);
-                        let pad_clearance = if physical > z.clearance { physical } else { z.clearance };
-                        if flash_layer(self.expr, item, layer) {
-                            self.add_item_knockout(item, layer, pad_clearance, &mut holes);
-                        } else if pad.padstack.drill.size.x > 0 {
-                            let hole = self.eval_min(DrcConstraintType::PhysicalHoleClearance, item, info.item, layer);
-                            let hole_clearance = if hole > pad_clearance { hole } else { pad_clearance };
-                            transform_hole_to_polygon(pad, &mut holes, hole_clearance, self.max_error, ErrorLoc::Outside);
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         if hatch {
-            for (t, track) in (0..).zip(board.tracks.iter()) {
-                let BoardTrack::Via(via) = track else { continue };
+            let via_ids: Vec<u32> = match self.index {
+                Some(index) => index.vias_in(layer, &info.bbox, i64::from(self.state.worst_clearance)),
+                None => indices(&board.tracks).collect(),
+            };
+            for t in via_ids {
+                let BoardTrack::Via(via) = &board.tracks[t as usize] else { continue };
                 let item = ItemId::Track(t);
                 if !via.is_on_layer(layer, board) || !via.bounding_box().inflated_by(self.state.worst_clearance).intersects(&info.bbox) {
                     continue;
@@ -424,38 +441,58 @@ impl Filler<'_> {
             jobs.push(Knockout::Pad(item));
         }
 
-        let mut processed_vias: HashSet<ViaKnockoutKey> = HashSet::new();
-        let mut processed_tracks: HashSet<TrackKnockoutKey> = HashSet::new();
-        for (t, track) in (0..).zip(board.tracks.iter()) {
-            let item = ItemId::Track(t);
-            if !item.is_on_layer(board, layer) {
-                continue;
-            }
-            let fresh = match track {
-                BoardTrack::Via(via) => processed_vias.insert((via.pos, via.drill_value(&board.legacy, board.net_name(via.net)).max(via.width(layer)), via.net)),
-                BoardTrack::Track(track) => processed_tracks.insert(track_knockout_key(track.start, track.end, track.width)),
-            };
-            if fresh {
-                jobs.push(Knockout::Track(item));
-            }
-        }
-
-        for (f, fp) in board.footprints.iter().enumerate() {
-            jobs.push(Knockout::Courtyard(f));
-            for id in [FieldId::Reference, FieldId::Value] {
-                if let Some(field) = fp.fields.iter().position(|field| field.id == id) {
-                    jobs.push(Knockout::Graphic(ItemId::Field { footprint: f as u32, field: field as u32 }));
+        let need_courtyards = self.engine.has_rules_for_constraint_type(DrcConstraintType::PhysicalClearance);
+        match self.index {
+            Some(index) => {
+                jobs.extend(index.tracks_in(layer, &zone_boundingbox, 0).into_iter().map(|t| Knockout::Track(ItemId::Track(t))));
+                let cts = if need_courtyards { index.courtyards_in(&zone_boundingbox, 0) } else { Vec::new() };
+                let fields = index.fp_fields_in(layer, &zone_boundingbox, 0);
+                let mut fdrawings: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+                for (f, d) in index.fp_drawings_in(layer, &zone_boundingbox, 0) {
+                    fdrawings.entry(f).or_default().push(d);
                 }
+                let fps: BTreeSet<u32> = cts.iter().copied().chain(fields.iter().map(|x| x.0)).chain(fdrawings.keys().copied()).collect();
+                let (mut ci, mut fi) = (0, 0);
+                for f in fps {
+                    if ci < cts.len() && cts[ci] == f {
+                        jobs.push(Knockout::Courtyard(f as usize));
+                        ci += 1;
+                    }
+                    while fi < fields.len() && fields[fi].0 == f {
+                        jobs.push(Knockout::Graphic(ItemId::Field { footprint: f, field: fields[fi].2 }));
+                        fi += 1;
+                    }
+                    if let Some(drawings) = fdrawings.remove(&f) {
+                        jobs.push(Knockout::FootprintDrawings(f as usize, drawings));
+                    }
+                }
+                jobs.extend(index.drawings_in(layer, &zone_boundingbox, 0).into_iter().map(|d| Knockout::Graphic(ItemId::Drawing(d))));
             }
-            let drawings: Vec<u32> = match self.index {
-                Some(index) => index.copper_drawings[f].clone(),
-                None => indices(&fp.drawings).collect(),
-            };
-            if !drawings.is_empty() {
-                jobs.push(Knockout::FootprintDrawings(f, drawings));
+            None => {
+                let mut processed_vias: HashSet<ViaKnockoutKey> = HashSet::new();
+                let mut processed_tracks: HashSet<TrackKnockoutKey> = HashSet::new();
+                for (t, track) in (0..).zip(board.tracks.iter()) {
+                    let item = ItemId::Track(t);
+                    if !item.is_on_layer(board, layer) { continue; }
+                    let fresh = match track {
+                        BoardTrack::Via(via) => processed_vias.insert((via.pos, via.drill_value(&board.legacy, board.net_name(via.net)).max(via.width(layer)), via.net)),
+                        BoardTrack::Track(track) => processed_tracks.insert(track_knockout_key(track.start, track.end, track.width)),
+                    };
+                    if fresh { jobs.push(Knockout::Track(item)); }
+                }
+                for (f, fp) in board.footprints.iter().enumerate() {
+                    if need_courtyards { jobs.push(Knockout::Courtyard(f)); }
+                    for id in [FieldId::Reference, FieldId::Value] {
+                        if let Some(field) = fp.fields.iter().position(|field| field.id == id) {
+                            jobs.push(Knockout::Graphic(ItemId::Field { footprint: f as u32, field: field as u32 }));
+                        }
+                    }
+                    let drawings: Vec<u32> = indices(&fp.drawings).collect();
+                    if !drawings.is_empty() { jobs.push(Knockout::FootprintDrawings(f, drawings)); }
+                }
+                jobs.extend(indices(&board.drawings).map(|d| Knockout::Graphic(ItemId::Drawing(d))));
             }
         }
-        jobs.extend(indices(&board.drawings).map(|d| Knockout::Graphic(ItemId::Drawing(d))));
         if include_zone_clearances {
             jobs.extend((0..self.zones.len()).map(Knockout::Zone));
         }
@@ -473,11 +510,11 @@ impl Filler<'_> {
                 })
                 .collect()
         });
-        for part in &parts {
-            holes.append_set(part);
+        for part in parts {
+            holes.append_owned(part);
         }
         let _scope = op_trace::scope("holes_simplify");
-        super::memo::simplify(self.memo, holes);
+        super::memo::simplify_coalesced(self.memo, &self.state.flight, holes);
     }
 
     fn knockout(&self, zone: usize, layer: PcbLayerId, job: &Knockout, zone_boundingbox: &Box2I, holes: &mut ShapePolySet) {
@@ -578,15 +615,21 @@ impl Filler<'_> {
                 let _adopted = op_trace::adopt(&context);
                 let _scope = op_trace::scope("zone_clearance");
                 let mut poly = ShapePolySet::new();
-                super::zone_geom::zone_fill_to_polygon(fill, &mut poly, *clearance, ErrorLoc::Outside, max_error, self.memo);
+                if *clearance == 0 {
+                    poly.append_set(fill);
+                } else {
+                    let mut temp = fill.clone_drop_triangulation();
+                    super::memo::inflate_with_linked_holes_coalesced(self.memo, &self.state.flight, &mut temp, *clearance + max_error, max_error);
+                    poly.append_owned(temp);
+                }
                 poly
             })
             .collect();
-        for poly in &polys {
-            holes.append_set(poly);
+        for poly in polys {
+            holes.append_owned(poly);
         }
         let _scope = op_trace::scope("zone_clearances_simplify");
-        super::memo::simplify(self.memo, holes);
+        super::memo::simplify_coalesced(self.memo, &self.state.flight, holes);
     }
 
     fn higher_priority_knockouts(&self, zone: usize, layer: PcbLayerId) -> ShapePolySet {
@@ -614,23 +657,41 @@ impl Filler<'_> {
             *fill = done.clone_drop_triangulation();
             return;
         }
-        let started = std::time::Instant::now();
-        let _scope = crate::geom::op_trace::scope("prune");
-        let pre_deflate = fill.clone_drop_triangulation();
-        if same_net_apron.outline_count() > 0 {
-            let mut apron = same_net_apron.clone_drop_triangulation();
-            apron.inflate(epsilon, CornerStrategy::RoundAllCorners, self.max_error, false);
-            fill.boolean_add(&apron);
-        }
-        fill.deflate(half_min_width - epsilon, CornerStrategy::ChamferAllCorners, self.max_error);
-        fill.fracture(true);
-        connect_nearby_polys(fill, min_thickness);
-        delete_blobs(fill, min_thickness);
-        fill.inflate(half_min_width - epsilon, CornerStrategy::RoundAllCorners, self.max_error, true);
-        fill.boolean_intersection(&pre_deflate);
-        if let Some(key) = key {
-            super::memo::put_poly(self.memo, key, fill, started.elapsed());
-        }
+        let compute = |mut work: ShapePolySet| {
+            let started = std::time::Instant::now();
+            let _scope = crate::geom::op_trace::scope("prune");
+            let pre_deflate = work.clone_drop_triangulation();
+            if same_net_apron.outline_count() > 0 {
+                let mut apron = same_net_apron.clone_drop_triangulation();
+                apron.inflate(epsilon, CornerStrategy::RoundAllCorners, self.max_error, false);
+                work.boolean_add(&apron);
+            }
+            work.deflate(half_min_width - epsilon, CornerStrategy::ChamferAllCorners, self.max_error);
+            work.fracture(true);
+            connect_nearby_polys(&mut work, min_thickness);
+            delete_blobs(&mut work, min_thickness);
+            work.inflate(half_min_width - epsilon, CornerStrategy::RoundAllCorners, self.max_error, true);
+            work.boolean_intersection(&pre_deflate);
+            (work, started.elapsed())
+        };
+        let Some(key) = key else {
+            *fill = compute(std::mem::take(fill)).0;
+            return;
+        };
+        let work = std::mem::take(fill);
+        let done = self.state.flight.polys.run(key, || {
+            if let Some(done) = super::memo::get_poly(self.memo, key) {
+                return done;
+            }
+            let (result, elapsed) = compute(work);
+            let arc = std::sync::Arc::new(result.clone_drop_triangulation());
+            if let Some(memo) = self.memo {
+                let bytes = arc.heap_bytes();
+                memo.put_arc(key, arc.clone(), bytes, elapsed);
+            }
+            arc
+        });
+        *fill = done.clone_drop_triangulation();
     }
 
     pub(super) fn fill_copper_zone(&self, zone: usize, layer: PcbLayerId, smoothed_outline: &ShapePolySet, max_extents: &ShapePolySet, caches: &mut super::FillCaches) -> ShapePolySet {
@@ -657,7 +718,7 @@ impl Filler<'_> {
         let iterative = self.iterative_refill;
         stages.next("clearances_and_spokes");
         let context = op_trace::context();
-        let (mut clearance_holes, (thermal_spokes, zone_clearances)) = super::inner_pool().install(|| {
+        let (clearance_holes, (thermal_spokes, zone_clearances)) = super::inner_pool().install(|| {
             rayon::join(
                 || {
                     let _adopted = op_trace::adopt(&context);
@@ -674,7 +735,7 @@ impl Filler<'_> {
                             }
                         }
                         if added_keepout_holes {
-                            super::memo::simplify(self.memo, &mut clearance_holes);
+                            super::memo::simplify_coalesced(self.memo, &self.state.flight, &mut clearance_holes);
                         }
                     }
                     clearance_holes
@@ -701,123 +762,116 @@ impl Filler<'_> {
             }
         }
         let higher_priority_knockouts = self.higher_priority_knockouts(zone, layer);
-        let memo_key = (!hatch).then(|| self.back_half_key(zone, &fill, &clearance_holes, &zone_clearances, &thermal_spokes, &thermal_pad_holes, &higher_priority_knockouts, smoothed_outline, max_extents)).flatten();
+        let needs_refill_cache = iterative && self.has_refill_knockout_source(zone, layer);
+        let memo_key = (!hatch).then(|| self.back_half_key(zone, &fill, &clearance_holes, &zone_clearances, &thermal_spokes, &thermal_pad_holes, &higher_priority_knockouts, smoothed_outline, max_extents, needs_refill_cache)).flatten();
         if let Some(job) = memo_key.and_then(|key| super::memo::get_job(self.memo, key)) {
             caches.pre_knockout_fill = job.pre_knockout_fill.as_ref().map(ShapePolySet::clone_drop_triangulation);
             caches.same_net_apron = job.same_net_apron.as_ref().map(ShapePolySet::clone_drop_triangulation);
             return job.fill.clone_drop_triangulation();
         }
-        stages.next("spoke_test");
-        if !thermal_spokes.is_empty() {
-            let mut test_areas = fill.clone_drop_triangulation();
-            test_areas.boolean_subtract(&clearance_holes);
-            if zone_clearances.outline_count() > 0 {
-                test_areas.boolean_subtract(&zone_clearances);
-            }
+        let run_back_half = |mut fill: ShapePolySet, mut clearance_holes: ShapePolySet, mut thermal_rings: ShapePolySet, zone_clearances: ShapePolySet, thermal_spokes: Vec<crate::geom::shape_line_chain::ShapeLineChain>, higher_priority_knockouts: ShapePolySet| -> (super::memo::JobResult, Option<ShapePolySet>) {
+            let (mut pre_knockout_fill, mut same_net_apron_cache, mut pre_hatch_solid_fill) = (None, None, None);
+            stages.next("spoke_test");
+            super::spokes::filter_and_add_thermal_spokes(&mut fill, &clearance_holes, &zone_clearances, &thermal_spokes, half_min_width, epsilon, max_error);
+            drop(thermal_spokes);
+            stages.next("subtract_holes_deflate");
+            fill.boolean_subtract(&clearance_holes);
             if half_min_width - epsilon > epsilon {
-                test_areas.deflate(half_min_width - epsilon, fast_corner_strategy, max_error);
-                test_areas.inflate(half_min_width - epsilon, fast_corner_strategy, max_error, false);
-            }
-            test_areas.build_bbox_caches();
-            let outline_boxes: Vec<Box2I> = (0..test_areas.outline_count()).map(|i| *test_areas.coutline(i).cached_bbox()).collect();
-            for (s, spoke) in thermal_spokes.iter().enumerate() {
-                let test_pt = spoke.cpoint(3);
-                if (0..).zip(outline_boxes.iter()).any(|(i, outline_box)| outline_box.contains(test_pt) && test_areas.contains(test_pt, i, 1, true)) {
-                    fill.add_outline(spoke);
-                    continue;
+                fill.deflate(half_min_width - epsilon, fast_corner_strategy, max_error);
+                if thermal_rings.outline_count() > 0 {
+                    thermal_rings.deflate(half_min_width - epsilon, fast_corner_strategy, max_error);
                 }
-                for (o, other) in thermal_spokes.iter().enumerate() {
-                    if o != s && other.point_inside(test_pt, 1, true) && spoke.point_inside(other.cpoint(3), 1, true) {
-                        fill.add_outline(spoke);
-                        break;
+            }
+            delete_blobs(&mut fill, z.min_thickness);
+            stages.next("fracture_connect");
+            if hatch && !self.state.prototype_zone_fill {
+                let mut rings_to_protect = thermal_rings.clone();
+                rings_to_protect.boolean_add(&clearance_holes);
+                let board = self.board();
+                for &item in &connections.solid {
+                    let ItemRef::Via(via) = item.view(board) else { continue };
+                    if !item.is_on_layer(board, layer) { continue; }
+                    let mut disc = ShapePolySet::new();
+                    transform_circle_to_polygon(&mut disc, via.pos, via.width(layer) / 2, max_error, ErrorLoc::Outside);
+                    disc.boolean_intersection(smoothed_outline);
+                    rings_to_protect.boolean_add(&disc);
+                }
+                if needs_refill_cache {
+                    let mut solid = fill.clone_drop_triangulation();
+                    if half_min_width - epsilon > epsilon {
+                        solid.inflate(half_min_width - epsilon, corner_strategy, max_error, true);
                     }
+                    solid.boolean_intersection(max_extents);
+                    solid.boolean_subtract(&clearance_holes);
+                    pre_hatch_solid_fill = Some(solid);
                 }
+                self.add_hatch_fill_type_on_zone(zone, layer, &mut fill, &rings_to_protect);
+            } else if z.fill_mode == ZoneFillMode::CopperThieving {
+                self.add_copper_thieving_pattern(zone, layer, &mut fill);
+            } else {
+                fill.fracture(true);
+                connect_nearby_polys(&mut fill, z.min_thickness);
             }
-        }
-
-        stages.next("subtract_holes_deflate");
-        fill.boolean_subtract(&clearance_holes);
-        if half_min_width - epsilon > epsilon {
-            fill.deflate(half_min_width - epsilon, fast_corner_strategy, max_error);
-            if thermal_rings.outline_count() > 0 {
-                thermal_rings.deflate(half_min_width - epsilon, fast_corner_strategy, max_error);
+            stages.next("inflate");
+            if half_min_width - epsilon > epsilon {
+                fill.inflate(half_min_width - epsilon, corner_strategy, max_error, true);
             }
-        }
-        delete_blobs(&mut fill, z.min_thickness);
-        stages.next("fracture_connect");
-
-        if hatch && !self.state.prototype_zone_fill {
-            let mut rings_to_protect = thermal_rings.clone();
-            rings_to_protect.boolean_add(&clearance_holes);
-            let board = self.board();
-            for &item in &connections.solid {
-                let ItemRef::Via(via) = item.view(board) else { continue };
-                if !item.is_on_layer(board, layer) {
-                    continue;
+            stages.next("rings_extents_holes");
+            fill.boolean_add(&thermal_rings);
+            drop(thermal_rings);
+            clearance_holes.append_owned(thermal_pad_holes);
+            fill.boolean_intersection(max_extents);
+            fill.boolean_subtract(&clearance_holes);
+            stages.next("apron_and_zone_clearances");
+            let (mut same_net_apron, mut knockouts_applied) = (ShapePolySet::new(), false);
+            if needs_refill_cache {
+                same_net_apron = smoothed_outline.clone_drop_triangulation();
+                same_net_apron.boolean_subtract(max_extents);
+                same_net_apron.boolean_subtract(&clearance_holes);
+                drop(clearance_holes);
+                pre_knockout_fill = Some(fill.clone());
+                if zone_clearances.outline_count() > 0 {
+                    same_net_apron_cache = Some(same_net_apron.clone());
+                    fill.boolean_subtract(&zone_clearances);
+                    same_net_apron.boolean_subtract(&zone_clearances);
+                    knockouts_applied = true;
+                } else {
+                    same_net_apron_cache = Some(same_net_apron);
+                    same_net_apron = ShapePolySet::new();
                 }
-                let mut disc = ShapePolySet::new();
-                transform_circle_to_polygon(&mut disc, via.pos, via.width(layer) / 2, max_error, ErrorLoc::Outside);
-                disc.boolean_intersection(smoothed_outline);
-                rings_to_protect.boolean_add(&disc);
+            } else {
+                drop(clearance_holes);
             }
-            if iterative {
-                let mut solid = fill.clone_drop_triangulation();
-                if half_min_width - epsilon > epsilon {
-                    solid.inflate(half_min_width - epsilon, corner_strategy, max_error, true);
-                }
-                solid.boolean_intersection(max_extents);
-                solid.boolean_subtract(&clearance_holes);
-                caches.pre_hatch_solid_fill = Some(solid);
-            }
-            self.add_hatch_fill_type_on_zone(zone, layer, &mut fill, &rings_to_protect);
-        } else if z.fill_mode == ZoneFillMode::CopperThieving {
-            self.add_copper_thieving_pattern(zone, layer, &mut fill);
-        } else {
+            drop(zone_clearances);
+            stages.next("prune");
+            if knockouts_applied { self.post_knockout_min_width_prune(zone, &mut fill, &same_net_apron); }
+            drop(same_net_apron);
+            stages.next("higher_priority");
+            if higher_priority_knockouts.outline_count() > 0 { fill.boolean_subtract(&higher_priority_knockouts); }
+            drop(higher_priority_knockouts);
+            drop_sub_resolution_outlines(&mut fill, max_error);
+            stages.next("final_fracture");
             fill.fracture(true);
-            connect_nearby_polys(&mut fill, z.min_thickness);
-        }
-
-        stages.next("inflate");
-        if half_min_width - epsilon > epsilon {
-            fill.inflate(half_min_width - epsilon, corner_strategy, max_error, true);
-        }
-        stages.next("rings_extents_holes");
-        fill.boolean_add(&thermal_rings);
-
-        clearance_holes.append_set(&thermal_pad_holes);
-        fill.boolean_intersection(max_extents);
-        fill.boolean_subtract(&clearance_holes);
-
-        stages.next("apron_and_zone_clearances");
-        let mut same_net_apron = ShapePolySet::new();
-        let mut knockouts_applied = false;
-        if iterative {
-            same_net_apron = smoothed_outline.clone_drop_triangulation();
-            same_net_apron.boolean_subtract(max_extents);
-            same_net_apron.boolean_subtract(&clearance_holes);
-            caches.pre_knockout_fill = Some(fill.clone());
-            caches.same_net_apron = Some(same_net_apron.clone());
-            if zone_clearances.outline_count() > 0 {
-                fill.boolean_subtract(&zone_clearances);
-                same_net_apron.boolean_subtract(&zone_clearances);
-                knockouts_applied = true;
-            }
-        }
-        stages.next("prune");
-        if knockouts_applied {
-            self.post_knockout_min_width_prune(zone, &mut fill, &same_net_apron);
-        }
-        stages.next("higher_priority");
-        if higher_priority_knockouts.outline_count() > 0 {
-            fill.boolean_subtract(&higher_priority_knockouts);
-        }
-        drop_sub_resolution_outlines(&mut fill, max_error);
-        stages.next("final_fracture");
-        fill.fracture(true);
+            (super::memo::JobResult { fill, pre_knockout_fill, same_net_apron: same_net_apron_cache }, pre_hatch_solid_fill)
+        };
         if let Some(key) = memo_key {
-            super::memo::put_job(self.memo, key, &super::memo::JobResult { fill: fill.clone(), pre_knockout_fill: caches.pre_knockout_fill.clone(), same_net_apron: caches.same_net_apron.clone() }, started.elapsed());
+            let job = self.state.flight.jobs.run(key, || {
+                if let Some(job) = super::memo::get_job(self.memo, key) {
+                    return job;
+                }
+                let arc = std::sync::Arc::new(run_back_half(fill, clearance_holes, thermal_rings, zone_clearances, thermal_spokes, higher_priority_knockouts).0);
+                super::memo::put_job_arc(self.memo, key, arc.clone(), started.elapsed());
+                arc
+            });
+            caches.pre_knockout_fill = job.pre_knockout_fill.as_ref().map(ShapePolySet::clone_drop_triangulation);
+            caches.same_net_apron = job.same_net_apron.as_ref().map(ShapePolySet::clone_drop_triangulation);
+            return job.fill.clone_drop_triangulation();
         }
-        fill
+        let (job, pre_hatch) = run_back_half(fill, clearance_holes, thermal_rings, zone_clearances, thermal_spokes, higher_priority_knockouts);
+        caches.pre_knockout_fill = job.pre_knockout_fill;
+        caches.same_net_apron = job.same_net_apron;
+        caches.pre_hatch_solid_fill = pre_hatch;
+        job.fill
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -832,6 +886,7 @@ impl Filler<'_> {
         higher_priority_knockouts: &ShapePolySet,
         smoothed_outline: &ShapePolySet,
         max_extents: &ShapePolySet,
+        needs_refill_cache: bool,
     ) -> Option<super::memo::Digest> {
         let memo = self.memo?;
         let z = self.zones[zone].zone;
@@ -840,7 +895,7 @@ impl Filler<'_> {
             return None;
         }
         let mut hasher = memo.hasher(3);
-        hasher.int(i64::from(z.min_thickness)).int(i64::from(self.max_error)).flag(self.iterative_refill).int(thermal_spokes.len() as i64);
+        hasher.int(i64::from(z.min_thickness)).int(i64::from(self.max_error)).flag(self.iterative_refill).flag(needs_refill_cache).int(thermal_spokes.len() as i64);
         for spoke in thermal_spokes {
             if !hasher.chain(spoke) {
                 return None;

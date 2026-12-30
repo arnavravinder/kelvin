@@ -2,6 +2,8 @@
 // spokes on: PAD::GetBoundingBox( aLayer ) and PCB_VIA::GetBoundingBox( aLayer ).
 
 use crate::geom::box2::Box2I;
+use crate::geom::corner_strategy::CornerStrategy;
+use crate::geom::rtree::RTree;
 use crate::geom::seg::Seg;
 use crate::geom::shape::ErrorLoc;
 use crate::geom::shape_line_chain::{Intersection, ShapeLineChain};
@@ -21,6 +23,7 @@ use super::super::track::Via;
 use super::super::trigo::{rotate_point, EdaAngle, ANGLE_0, ANGLE_90};
 use super::super::units::ki_round;
 use super::super::zone::ZoneFillMode;
+use super::board_index::rtree_bounds;
 use super::Filler;
 
 pub(crate) fn clamp(value: i32, low: i32, high: i32) -> i32 {
@@ -224,4 +227,101 @@ impl Filler<'_> {
 fn has_custom_spokes(pad: &Pad, layer: PcbLayerId) -> bool {
     let props = pad.padstack.copper_layer(layer);
     props.shape.shape == PadShape::Custom && props.custom_shapes.iter().any(|p| p.proxy && p.shape.base.shape == ShapeType::Segment)
+}
+
+fn filter_polyset_near(src: &ShapePolySet, pt_tree: &RTree<usize, i32>, reach: i64) -> ShapePolySet {
+    let mut out = ShapePolySet::new();
+    for i in 0..src.outline_count() {
+        let Some((min, max)) = rtree_bounds(src.coutline(i).bbox(0), reach) else { continue };
+        let mut hit = false;
+        pt_tree.search(min, max, |_| {
+            hit = true;
+            false
+        });
+        if hit {
+            out.add_polygon(src.cpolygon(i));
+        }
+    }
+    out
+}
+
+pub(super) fn filter_and_add_thermal_spokes(
+    fill: &mut ShapePolySet,
+    clearance_holes: &ShapePolySet,
+    zone_clearances: &ShapePolySet,
+    thermal_spokes: &[ShapeLineChain],
+    half_min_width: i32,
+    epsilon: i32,
+    max_error: i32,
+) {
+    if thermal_spokes.is_empty() {
+        return;
+    }
+    let mut pt_tree = RTree::new();
+    for (s, spoke) in thermal_spokes.iter().enumerate() {
+        let pt = spoke.cpoint(3);
+        pt_tree.insert([pt.x, pt.y], [pt.x, pt.y], s);
+    }
+    let do_morph = half_min_width - epsilon > epsilon;
+    let r = i64::from((half_min_width - epsilon).max(0));
+    let pre_reach = if do_morph { 4 * r + i64::from(max_error) + 10_000 } else { 10_000 };
+    let post_reach = if do_morph { 2 * r + i64::from(max_error) + 10_000 } else { 10_000 };
+    let mut test_areas = filter_polyset_near(fill, &pt_tree, post_reach);
+    if test_areas.outline_count() > 0 {
+        let filtered_holes = filter_polyset_near(clearance_holes, &pt_tree, pre_reach);
+        if filtered_holes.outline_count() > 0 {
+            test_areas.boolean_subtract(&filtered_holes);
+        }
+        if zone_clearances.outline_count() > 0 {
+            let filtered_zones = filter_polyset_near(zone_clearances, &pt_tree, pre_reach);
+            if filtered_zones.outline_count() > 0 {
+                test_areas.boolean_subtract(&filtered_zones);
+            }
+        }
+        if do_morph && test_areas.outline_count() > 0 {
+            test_areas.deflate(half_min_width - epsilon, CornerStrategy::ChamferAllCorners, max_error);
+            test_areas.inflate(half_min_width - epsilon, CornerStrategy::ChamferAllCorners, max_error, false);
+        }
+        test_areas.build_bbox_caches();
+    }
+    let mut outline_tree = RTree::new();
+    for i in 0..test_areas.outline_count() {
+        if let Some((min, max)) = rtree_bounds(*test_areas.coutline(i).cached_bbox(), 0) {
+            outline_tree.insert(min, max, i);
+        }
+    }
+    let mut spoke_tree = RTree::new();
+    for (s, spoke) in thermal_spokes.iter().enumerate() {
+        if let Some((min, max)) = rtree_bounds(*spoke.cached_bbox(), 0) {
+            spoke_tree.insert(min, max, s);
+        }
+    }
+    for (s, spoke) in thermal_spokes.iter().enumerate() {
+        let test_pt = spoke.cpoint(3);
+        let mut connected = false;
+        outline_tree.search([test_pt.x, test_pt.y], [test_pt.x, test_pt.y], |i| {
+            if test_areas.contains(test_pt, i, 1, true) {
+                connected = true;
+                return false;
+            }
+            true
+        });
+        if connected {
+            fill.add_outline(spoke);
+            continue;
+        }
+        let mut joined = false;
+        let lo = [test_pt.x.saturating_sub(1), test_pt.y.saturating_sub(1)];
+        let hi = [test_pt.x.saturating_add(1), test_pt.y.saturating_add(1)];
+        spoke_tree.search(lo, hi, |o| {
+            if o != s && thermal_spokes[o].point_inside(test_pt, 1, true) && spoke.point_inside(thermal_spokes[o].cpoint(3), 1, true) {
+                joined = true;
+                return false;
+            }
+            true
+        });
+        if joined {
+            fill.add_outline(spoke);
+        }
+    }
 }

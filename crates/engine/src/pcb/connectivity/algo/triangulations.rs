@@ -111,6 +111,28 @@ pub fn cache_zone_fill_triangulation(board: &Board, zone: usize, layer: PcbLayer
     cache.write().expect("no thread panics while it holds the zone triangulations").insert((zone, layer), (poly, ZoneLayers::default()));
 }
 
+pub(crate) fn prune_zone_fill_triangulation_outlines(board: &Board, zone: usize, layer: PcbLayerId, expected_outlines: i32, deleted_desc: &[i32]) {
+    if deleted_desc.is_empty() {
+        return;
+    }
+    let mut entries = board.zone_triangulations.entries.write().expect("no thread panics while it holds the zone triangulations");
+    if !entries.get(&(zone, layer)).is_some_and(|(poly, _)| poly.is_triangulation_up_to_date() && poly.outline_count() == expected_outlines) {
+        return;
+    }
+    let Some((arc, _)) = entries.remove(&(zone, layer)) else {
+        return;
+    };
+    if deleted_desc.len() >= expected_outlines as usize {
+        return;
+    }
+    let mut poly = Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone());
+    for &idx in deleted_desc {
+        poly.delete_polygon_and_triangulation_data(idx, false);
+    }
+    poly.update_triangulation_data_hash();
+    entries.insert((zone, layer), (Arc::new(poly), ZoneLayers::default()));
+}
+
 fn layer_twin(entries: &HashMap<(usize, PcbLayerId), (Arc<ShapePolySet>, ZoneLayers)>, zone: usize, layer: PcbLayerId, outlines: &[LineChain]) -> Option<Arc<ShapePolySet>> {
     entries.iter().find(|&(&(other_zone, other_layer), (poly, _))| other_zone == zone && other_layer != layer && poly.is_triangulation_up_to_date() && same_outlines(poly, outlines)).map(|(_, (poly, _))| poly.clone())
 }
