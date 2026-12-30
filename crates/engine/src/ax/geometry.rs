@@ -1,6 +1,9 @@
+use std::cell::OnceCell;
+
 use crate::geom::V2;
 use crate::geom::box2::Box2I;
 use crate::geom::shape_arc::ShapeArc;
+use crate::geom::vector2d::V2L;
 use crate::pcb::board::Board;
 use crate::pcb::footprint::Footprint;
 use crate::pcb::item::Drawing;
@@ -9,6 +12,33 @@ use crate::pcb::shape::ShapeType;
 use crate::pcb::track::Track;
 
 const ARC_ERROR_NM: i32 = 1_000;
+
+pub(super) fn span_box(a: V2, b: V2) -> Box2I {
+    let min = V2::new(a.x.min(b.x), a.y.min(b.y));
+    let max = V2::new(a.x.max(b.x), a.y.max(b.y));
+    Box2I::new(min, V2L::new(i64::from(max.x) - i64::from(min.x), i64::from(max.y) - i64::from(min.y)))
+}
+
+pub(super) fn points_box(points: &[V2]) -> Box2I {
+    let Some(&first) = points.first() else { return Box2I::default() };
+    let (mut min, mut max) = (first, first);
+    for &point in &points[1..] {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+    }
+    Box2I::new(min, V2L::new(i64::from(max.x) - i64::from(min.x), i64::from(max.y) - i64::from(min.y)))
+}
+
+pub(super) fn arc_bounds_safe(center: V2, radius: f64) -> bool {
+    let limit = (i64::from(i32::MAX) - 1_000_000) as u64;
+    radius.is_finite()
+        && radius >= 0.0
+        && radius < f64::from(i32::MAX / 2)
+        && i64::from(center.x).unsigned_abs().saturating_add(radius as u64) < limit
+        && i64::from(center.y).unsigned_abs().saturating_add(radius as u64) < limit
+}
 
 pub fn point_box_distance(p: V2, target: &Box2I) -> i64 {
     let gap = |low: i32, high: i32, at: i32| (i64::from(low) - i64::from(at)).max(i64::from(at) - i64::from(high)).max(0);
@@ -32,14 +62,65 @@ pub fn segment_box_distance(a: V2, b: V2, target: &Box2I) -> i64 {
     corners.into_iter().map(to_segment).fold(ends, i64::min)
 }
 
+fn arc_polyline(arc: &ShapeArc) -> Vec<V2> {
+    arc.convert_to_polyline(ARC_ERROR_NM, None).cpoints().to_vec()
+}
+
 pub fn arc_points(start: V2, mid: V2, end: V2) -> Vec<V2> {
-    ShapeArc::new(start, mid, end, 0).convert_to_polyline(ARC_ERROR_NM, None).cpoints().to_vec()
+    arc_polyline(&ShapeArc::new(start, mid, end, 0))
 }
 
 fn line_box_distance(points: &[V2], target: &Box2I) -> i64 {
     match points {
         [one] => point_box_distance(*one, target),
         _ => points.array_windows().map(|&[a, b]| segment_box_distance(a, b, target)).min().unwrap_or(i64::MAX),
+    }
+}
+
+pub(super) enum TrackReach {
+    Line([V2; 2]),
+    Arc { arc: ShapeArc, bbox: Box2I, extra: i64, points: OnceCell<Vec<V2>> },
+}
+
+impl TrackReach {
+    pub(super) fn new(track: &Track) -> TrackReach {
+        match track.mid {
+            None => TrackReach::Line([track.start, track.end]),
+            Some(mid) => {
+                let arc = ShapeArc::new(track.start, mid, track.end, 0);
+                if arc_bounds_safe(arc.center(), arc.radius()) {
+                    let bbox = arc.bbox(0);
+                    TrackReach::Arc { arc, bbox, extra: i64::from(ARC_ERROR_NM) * 4 + 4, points: OnceCell::new() }
+                } else {
+                    let pts = arc_polyline(&arc);
+                    let bbox = points_box(&pts);
+                    TrackReach::Arc { arc, bbox, extra: 0, points: OnceCell::from(pts) }
+                }
+            }
+        }
+    }
+
+    pub(super) fn bounds(&self) -> Box2I {
+        match self {
+            TrackReach::Line([a, b]) => span_box(*a, *b),
+            TrackReach::Arc { bbox, .. } => *bbox,
+        }
+    }
+
+    pub(super) fn extra(&self, width: i32) -> i64 {
+        let half = i64::from(width.max(0) / 2);
+        match self {
+            TrackReach::Line(_) => half,
+            TrackReach::Arc { extra, .. } => half.saturating_add(*extra),
+        }
+    }
+
+    pub(super) fn distance(&self, width: i32, target: &Box2I) -> i64 {
+        let centre = match self {
+            TrackReach::Line([a, b]) => segment_box_distance(*a, *b, target),
+            TrackReach::Arc { arc, points, .. } => line_box_distance(points.get_or_init(|| arc_polyline(arc)), target),
+        };
+        (centre - i64::from(width / 2)).max(0)
     }
 }
 
