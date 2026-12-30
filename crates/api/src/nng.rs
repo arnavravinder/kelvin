@@ -1,7 +1,7 @@
 // Port of KiCad 10.0.8 libs/kinng/src/kinng.cpp (KINNG_REQUEST_SERVER), with the parts of NNG 1.x that it uses as
 // they appear on the wire: the req0 and rep0 protocols over the ipc transport.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const NNG_PROTO_REQ0: u16 = 0x30;
 const NNG_PROTO_REP0: u16 = 0x31;
 pub(crate) const MAX_MESSAGE_SIZE: u64 = 256 * 1024 * 1024;
+const READ_CHUNK_SIZE: usize = 256 * 1024;
+const INITIAL_READ_CAPACITY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const NNG_MAX_TTL: usize = 8;
 const REQUEST_ID_FLAG: u32 = 0x8000_0000;
@@ -287,26 +289,68 @@ fn read_message<S: Pipe>(stream: &mut S, first: u8, max_size: u64, timeouts: &Ti
     if max_size > 0 && len > max_size {
         return Err(ReadFailure::TooLarge(len));
     }
+    let total = usize::try_from(len).map_err(|_| ReadFailure::TooLarge(len))?;
     let deadline = Instant::now() + timeouts.body;
-    let mut message = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    let mut remaining = len;
-    while remaining > 0 {
-        let take = chunk.len().min(remaining as usize);
-        stream.read_exact_deadline(&mut chunk[..take], deadline).map_err(ReadFailure::Io)?;
-        message.extend_from_slice(&chunk[..take]);
-        remaining -= take as u64;
+    let mut message = Vec::with_capacity(total.min(INITIAL_READ_CAPACITY));
+    while message.len() < total {
+        let start = message.len();
+        let take = READ_CHUNK_SIZE.min(total - start);
+        let end = start + take;
+        if end > message.capacity() {
+            let target = total.min(message.capacity().saturating_mul(2).max(end));
+            message.reserve_exact(target - start);
+        }
+        message.resize(end, 0);
+        stream.read_exact_deadline(&mut message[start..end], deadline).map_err(ReadFailure::Io)?;
     }
     Ok(message)
 }
 
+fn write_all_vectored<S: Write>(stream: &mut S, mut parts: [&[u8]; 3]) -> io::Result<()> {
+    let mut start = 0;
+    while start < parts.len() {
+        if parts[start].is_empty() {
+            start += 1;
+            continue;
+        }
+        let mut slices = [IoSlice::new(&[]); 3];
+        let mut count = 0;
+        for part in &parts[start..] {
+            if !part.is_empty() {
+                slices[count] = IoSlice::new(part);
+                count += 1;
+            }
+        }
+        let written = if count == 1 {
+            stream.write(parts[start])
+        } else {
+            stream.write_vectored(&slices[..count])
+        };
+        let mut n = match written {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole message")),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        while n > 0 && start < parts.len() {
+            let len = parts[start].len();
+            if n >= len {
+                n -= len;
+                start += 1;
+            } else {
+                parts[start] = &parts[start][n..];
+                n = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_message<S: Write>(stream: &mut S, header: &[u8], body: &[u8]) -> io::Result<()> {
-    let mut frame = Vec::with_capacity(9 + header.len() + body.len());
-    frame.push(MESSAGE_TYPE);
-    frame.extend_from_slice(&((header.len() + body.len()) as u64).to_be_bytes());
-    frame.extend_from_slice(header);
-    frame.extend_from_slice(body);
-    stream.write_all(&frame)?;
+    let mut prefix = [0u8; 9];
+    prefix[0] = MESSAGE_TYPE;
+    prefix[1..].copy_from_slice(&((header.len() + body.len()) as u64).to_be_bytes());
+    write_all_vectored(stream, [&prefix, header, body])?;
     stream.flush()
 }
 
@@ -329,7 +373,7 @@ impl RequestClient {
         write_message(&mut self.stream, &id.to_be_bytes(), body)?;
         loop {
             let Some(first) = await_message(&mut self.stream)? else { return Err(io::Error::from(io::ErrorKind::UnexpectedEof)) };
-            let message = match read_message(&mut self.stream, first, self.recv_max_size, &Timeouts::default()) {
+            let mut message = match read_message(&mut self.stream, first, self.recv_max_size, &Timeouts::default()) {
                 Ok(message) => message,
                 Err(ReadFailure::Io(error)) => return Err(error),
                 Err(ReadFailure::TooLarge(_)) | Err(ReadFailure::Malformed) => {
@@ -337,7 +381,8 @@ impl RequestClient {
                 }
             };
             if message.len() >= 4 && message[..4] == id.to_be_bytes() {
-                return Ok(message[4..].to_vec());
+                message.drain(..4);
+                return Ok(message);
             }
         }
     }
