@@ -66,6 +66,9 @@ pub trait Recover {
     fn begin_call(&mut self) -> Arc<Job> {
         Arc::new(Job::default())
     }
+    fn prepare_tool(&mut self, _tool: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn keeps_drafts(&self) -> bool {
         false
     }
@@ -99,7 +102,10 @@ pub struct Inside {
 fn called<S: Recover>(session: &mut S, tool: &Tool<S>, arguments: Value) -> Result<ToolOutput, String> {
     let cut = tool.name == "do" && arguments["why"].as_str().is_some_and(|why| why.chars().nth(kelvin_ax::do_tool::WHY_MAX).is_some());
     let inside = session.entered(&tool.name, &arguments);
-    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (tool.call)(session, &tool.name, arguments))).unwrap_or_else(|panic| {
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.prepare_tool(&tool.name)?;
+        (tool.call)(session, &tool.name, arguments)
+    })).unwrap_or_else(|panic| {
         session.recover();
         let cause = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("no message");
         Err(format!("Kelvin failed inside {}: {cause}. The design that this server held was closed without a save; open it again", tool.name))
@@ -174,6 +180,8 @@ impl Reader {
             }
             self.server.unpark();
         }
+        drop(self.send);
+        self.server.unpark();
     }
 }
 
@@ -265,6 +273,7 @@ fn run<S: Recover + Send>(session: &mut S, tools: &[Tool<S>], instructions: &str
     let mut output = Output { client, calls: AgentCalls::default() };
     let mut queue = queue::Queue::default();
     let mut jobs = Jobs::new(session.stops_jobs());
+    let mut input_closed = false;
     loop {
         if !queue.is_empty() {
             while let Ok(incoming) = lines.try_recv() {
@@ -345,13 +354,22 @@ fn run<S: Recover + Send>(session: &mut S, tools: &[Tool<S>], instructions: &str
                 let mut input_error: Option<std::io::Error> = None;
                 let mut output_error: Option<std::io::Error> = None;
                 while !complete() {
+                    if input_closed {
+                        break;
+                    }
                     match lines.try_recv() {
                         Ok(Ok(incoming)) => {
                             let replies: Vec<Value> = match parsed(incoming) {
                                 None => Vec::new(),
                                 Some(Err(reply)) => vec![reply],
                                 Some(Ok(next)) => match &mut detached {
-                                    Some(running) if next["method"] != "ping" => each(&next, |item| answer_beside(running, &jobs, tools, item)).into_iter().collect(),
+                                    Some(running) if next["method"] != "ping" => {
+                                        let replies: Vec<Value> = each(&next, |item| answer_beside(running, &jobs, tools, item)).into_iter().collect();
+                                        if job.discarded() && let Some(cancel) = &canceller {
+                                            cancel();
+                                        }
+                                        replies
+                                    }
                                     None if next["method"] == "notifications/cancelled" && next["params"]["requestId"] == id => {
                                         if flag.swap(true, Ordering::SeqCst) {
                                             Vec::new()
@@ -375,7 +393,21 @@ fn run<S: Recover + Send>(session: &mut S, tools: &[Tool<S>], instructions: &str
                             input_error = Some(error);
                             break;
                         }
-                        Err(_) => {
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            input_closed = true;
+                            if canceller.is_some() || gone.is_some() {
+                                job.discard();
+                                if let Some(cancel) = &canceller {
+                                    cancel();
+                                }
+                                if let Some(gone) = &gone {
+                                    gone();
+                                }
+                                queue.take();
+                            }
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
                             std::thread::park_timeout(Duration::from_millis(20));
                             if complete() {
                                 break;
@@ -404,7 +436,11 @@ fn run<S: Recover + Send>(session: &mut S, tools: &[Tool<S>], instructions: &str
                         break;
                     }
                 }
-                if output_error.is_some() {
+                if input_error.is_some() || output_error.is_some() {
+                    job.discard();
+                    if let Some(cancel) = &canceller {
+                        cancel();
+                    }
                     gone.iter().for_each(|gone| gone());
                 }
                 let answer = worker.join().unwrap_or_else(|_| Err("the call did not finish".to_owned()));

@@ -349,12 +349,13 @@ pub struct Plugins {
     pub job: Option<crate::access::Job>,
     pub folder: Option<PathBuf>,
     pub imported: Option<PathBuf>,
+    pub stop: kelvin_plugins::Stopper,
     known: Option<(Option<PathBuf>, Registry)>,
 }
 
 impl Plugins {
     pub fn reset_project(&mut self) {
-        *self = Self { job: self.job, ..Self::default() };
+        *self = Self { job: self.job, stop: self.stop.clone(), ..Self::default() };
     }
 
     pub fn refresh(&mut self, project: Option<PathBuf>) -> &Registry {
@@ -387,6 +388,10 @@ pub fn execute(plugins: &mut Plugins, engine: Option<&mut Engine>, args: Value, 
     let engine = engine.or(unopened.as_mut()).expect("one of the two exists");
     let caller = plugins.job.map_or(Caller::Server(level), |job| Caller::Task(level, job));
     let mut script = Script::agent(args.code, caller);
+    script.stop = plugins.stop.clone();
+    if engine.run_job().discarded() {
+        script.stop.stop();
+    }
     if !script.permissions.has(kelvin_plugins::Permission::BoardWrite) && plugins.job.is_some() {
         script.refill = false;
     }
@@ -433,7 +438,7 @@ pub fn plugin(plugins: &mut Plugins, engine: Option<&mut Engine>, args: Value, l
             let (found, callable) = (runnable(registry, &args, out)?, callable(registry));
             let engine = engine.ok_or_else(|| refused(out, AxError::new(Fault::NoDesign, None, "no design is open", "pass path in the same call: do {path: \"board.kicad_pro\", code}")))?;
             let invocation = Invocation { params: &args.params, selection: &args.selection, callable, mode: args.mode(Mode::Apply), limits: None, external: kelvin_plugins::asks_to_open(&args.params) };
-            let ran = Runner::new(Caller::Server(level)).run(engine, &found, invocation).map_err(said(out))?;
+            let ran = Runner::stopped_by(Caller::Server(level), plugins.stop.clone()).run(engine, &found, invocation).map_err(said(out))?;
             answer(&ran, args.preview, engine.run_changes(), out).map(text)
         }
     }
