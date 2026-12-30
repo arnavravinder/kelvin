@@ -131,6 +131,7 @@ struct Done {
     outcome: Option<Outcome>,
     info: Result<Info, String>,
     after: After,
+    nonce: u64,
 }
 
 pub struct Vcs {
@@ -164,6 +165,7 @@ pub struct Vcs {
     pub pref_interval: TextEdit,
     pub compare: Option<Box<compare::Compare>>,
     job: Option<Receiver<Done>>,
+    last_loaded: Option<(u64, Instant)>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +221,7 @@ impl Default for Vcs {
             pref_interval: TextEdit::new(""),
             compare: None,
             job: None,
+            last_loaded: None,
         }
     }
 }
@@ -494,13 +497,15 @@ impl State {
         let Some(project) = self.vcs_project() else { return };
         let amend = self.vcs.amend;
         let include_secrets = self.vcs.open && self.vcs.section == Section::Remote;
+        let nonce = self.engine_nonce;
         let (send, receive) = channel();
         let work = move || {
             let (outcome, after) = job(&project);
-            let _ = send.send(Done { outcome, info: load(&project, amend, include_secrets), after });
+            let _ = send.send(Done { outcome, info: load(&project, amend, include_secrets), after, nonce });
         };
         self.vcs.busy = busy;
         self.vcs.job = Some(receive);
+        self.vcs.last_loaded = None;
         if rune::is_headless() && self.waits_for_loads() {
             work();
             self.vcs_take();
@@ -524,6 +529,11 @@ impl State {
 
     pub fn vcs_reading(&self) -> bool {
         self.vcs.job.is_some()
+    }
+
+    pub(crate) fn vcs_just_loaded(&self) -> bool {
+        self.vcs.info.is_some()
+            && self.vcs.last_loaded.is_some_and(|(nonce, at)| nonce == self.engine_nonce && at.elapsed() < Duration::from_millis(250))
     }
 
     pub fn vcs_refresh(&mut self) {
@@ -558,7 +568,7 @@ impl State {
             Ok(done) => done,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
-                Done { outcome: Some(Outcome { ok: false, text: "The version control thread stopped.".into(), offer: None, details: None }), info: Err(String::new()), after: After::Nothing }
+                Done { outcome: Some(Outcome { ok: false, text: "The version control thread stopped.".into(), offer: None, details: None }), info: Err(String::new()), after: After::Nothing, nonce: 0 }
             }
         };
         self.vcs.job = None;
@@ -585,6 +595,7 @@ impl State {
                     self.vcs.prefs = preferences.clone();
                 }
                 self.vcs.info = Some(info);
+                self.vcs.last_loaded = Some((done.nonce, Instant::now()));
             }
             Err(error) if !error.is_empty() => self.vcs.load_error = Some(error),
             Err(_) => {}

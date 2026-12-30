@@ -33,7 +33,7 @@ pub(crate) fn choose(s: &mut State, files: bool) {
         if let Some(files) = s.manager.files.as_mut() {
             files.refresh();
         }
-        if s.first_frame || s.vcs.info.is_none() {
+        if !s.vcs_just_loaded() {
             s.vcs_refresh();
         }
     }

@@ -202,25 +202,32 @@ impl Repo {
         Ok(Some(parse_porcelain_v2(&status.stdout)))
     }
 
-    pub(crate) fn file_status_from(&self, pathspec: &str, snapshot: Option<&StatusSnapshot>) -> Result<BTreeMap<String, FileStatus>, VcsError> {
-        let Some(snapshot) = snapshot else {
-            return Ok(BTreeMap::new());
-        };
-        let mut bits: BTreeMap<String, u32> = BTreeMap::new();
-        for (path, flag) in &snapshot.entries {
-            *bits.entry(path.clone()).or_default() |= *flag;
-        }
+    pub(crate) fn cached_files(&self, pathspec: &str) -> Result<Vec<String>, VcsError> {
         let mut list_args = vec!["ls-files", "-z", "--cached"];
         if !pathspec.is_empty() {
             list_args.extend(["--", pathspec]);
         }
-        for path in self.git().run(&list_args)?.split('\0').filter(|path| !path.is_empty()) {
-            bits.entry(path.to_string()).or_default();
+        Ok(self.git().run(&list_args)?.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect())
+    }
+
+    pub(crate) fn merge_file_status(snapshot: &StatusSnapshot, cached: Vec<String>) -> BTreeMap<String, FileStatus> {
+        let mut bits: BTreeMap<String, u32> = BTreeMap::new();
+        for (path, flag) in &snapshot.entries {
+            *bits.entry(path.clone()).or_default() |= *flag;
         }
-        Ok(bits
-            .into_iter()
+        for path in cached {
+            bits.entry(path).or_default();
+        }
+        bits.into_iter()
             .map(|(path, flags)| (path.clone(), FileStatus { path, status: convert_status(flags), flags }))
-            .collect())
+            .collect()
+    }
+
+    pub(crate) fn file_status_from(&self, pathspec: &str, snapshot: Option<&StatusSnapshot>) -> Result<BTreeMap<String, FileStatus>, VcsError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(Self::merge_file_status(snapshot, self.cached_files(pathspec)?))
     }
 
     pub fn file_status(&self, pathspec: &str) -> Result<BTreeMap<String, FileStatus>, VcsError> {

@@ -85,13 +85,6 @@ crates/app/src/simulator/tabs.rs|raw-error|error.to_string()
 crates/app/src/symbol_checker/mod.rs|raw-error|error.to_string()
 crates/app/src/symbol_editor/mod.rs|raw-error|Can't save file '{}': {error}
 crates/app/src/symbol_editor/mod.rs|raw-error|error.to_string()
-crates/app/src/vcs/mod.rs|identifier|date_text
-crates/app/src/vcs/mod.rs|identifier|default_ssh_key
-crates/app/src/vcs/mod.rs|identifier|iso_text
-crates/app/src/vcs/mod.rs|identifier|project_prefix
-crates/app/src/vcs/mod.rs|identifier|remote_url
-crates/app/src/vcs/mod.rs|identifier|remote_user
-crates/app/src/vcs/mod.rs|identifier|ssh_key
 crates/app/src/viewer3d/export.rs|raw-error|Can't save file: {error}
 crates/app/src/viewer3d/look_bar.rs|modifier|Drag or Option-scroll to orbit. Pan with two fingers. Pinch to zoom. Double-tap with two fingers to fit.
 crates/app/src/viewer3d/parts.rs|raw-error|The choice could not be saved: {error}

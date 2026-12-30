@@ -38,23 +38,25 @@ pub fn panel_snapshot(dir: &Path, project_name: &str, amend: bool, need_author: 
         return Ok(None);
     };
     let prefix = repo.prefix();
-    let (status_files, branches, remotes, author, snapshots) = std::thread::scope(|scope| {
-        let status_files = scope.spawn(|| {
-            let status = repo.status_snapshot(prefix, true)?;
-            let files = repo.file_status_from(prefix, status.as_ref())?;
-            Ok::<_, VcsError>((status, files))
-        });
+    let (status, cached, branches, remotes, author, snapshots) = std::thread::scope(|scope| {
+        let status = scope.spawn(|| repo.status_snapshot(prefix, true));
+        let cached = scope.spawn(|| repo.cached_files(prefix));
         let branches = scope.spawn(|| repo.list_branches());
         let remotes = scope.spawn(|| repo.remotes());
         let author = need_author.then(|| scope.spawn(|| repo.user_config()));
         let snapshots = LocalHistory::new(dir).snapshots();
-        let status_files = status_files.join().expect("vcs status thread finished");
+        let status = status.join().expect("vcs status thread finished");
+        let cached = cached.join().expect("vcs cached files thread finished");
         let branches = branches.join().expect("vcs branches thread finished");
         let remotes = remotes.join().expect("vcs remotes thread finished");
         let author = author.map_or_else(UserConfig::default, |handle| handle.join().expect("vcs config thread finished"));
-        (status_files, branches, remotes, author, snapshots)
+        (status, cached, branches, remotes, author, snapshots)
     });
-    let (status, mut files) = status_files?;
+    let status = status?;
+    let mut files = match status.as_ref() {
+        Some(snapshot) => Repo::merge_file_status(snapshot, cached?),
+        None => BTreeMap::new(),
+    };
     let header = status.as_ref().map(|snapshot| &snapshot.header);
     let changes = repo.commit_candidates_from(project_name, amend, status.as_ref())?;
     let (branch, upstream, remote_url, has_local_commits, has_head, last_message) = match header {
