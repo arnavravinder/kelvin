@@ -196,26 +196,16 @@ fn with_rules_texts(pass: memo::Pass, board: &mut Board, path: &Path, project: O
     let local = read("kicad_prl").and_then(|text| LocalSettings::parse(&text).ok());
     let design = BoardDesignSettings::load(project, board);
     let net_settings = NetSettings::load(project, &board.legacy);
-    let memo = memo::for_board(path);
-    board.zone_triangulations.set_fill_memo(memo.as_ref().map(std::sync::Arc::downgrade).unwrap_or_default());
-    let rules = FillRules {
-        design: &design,
-        net_settings: &net_settings,
-        project,
-        rules_text,
-        rules_name,
-        prototype_zone_fill: local.is_some_and(|local| local.board().prototype_zone_fills),
-        iterative_refill: true,
-        progress: None,
-        memo: memo.as_deref(),
-    };
+    let persistent = memo::for_board(path);
+    let ephemeral = (persistent.is_none() && board.zones.len() > 1).then(memo::ephemeral);
+    let active = persistent.as_ref().or(ephemeral.as_ref());
+    board.zone_triangulations.set_fill_memo(persistent.as_ref().map(Arc::downgrade).unwrap_or_default());
+    let rules = FillRules { design: &design, net_settings: &net_settings, project, rules_text, rules_name, prototype_zone_fill: local.is_some_and(|local| local.board().prototype_zone_fills), iterative_refill: true, progress: None, memo: active.map(|m| &**m) };
     drop(_scope);
     let _scope = op_trace::scope("run");
     let report = run(board, &rules);
     let started = std::time::Instant::now();
-    if memo.is_some() {
-        memo::finish_fill(path, pass);
-    }
+    if persistent.is_some() { memo::finish_fill(path, pass); }
     if op_trace::enabled() {
         eprintln!("TRACE after the fill: memo pass {:.3} s", started.elapsed().as_secs_f64());
     }
@@ -267,6 +257,9 @@ struct FillState {
     same_net_apron: HashMap<FillKey, ShapePolySet>,
     pre_hatch_solid_fill: HashMap<FillKey, ShapePolySet>,
     refill_results: HashMap<FillKey, (u128, ShapePolySet)>,
+    post_prune_results: HashMap<FillKey, (u128, ShapePolySet)>,
+    flight: memo::FillFlight,
+    heavy_gate: memo::HeavyGate,
     refused: Mutex<BTreeSet<usize>>,
     rule_memo: FunctionMemo,
 }
@@ -374,8 +367,8 @@ impl<'a> Filler<'a> {
     }
 
     fn fill_single_zone(&self, zone: usize, layer: PcbLayerId, caches: &mut FillCaches) -> Option<ShapePolySet> {
-        let board_outline = self.state.board_outline_valid.then(|| self.state.board_outline.clone());
-        let (max_extents, smoothed) = self.build_smoothed_poly(zone, layer, board_outline.as_ref(), true)?;
+        let board_outline = self.state.board_outline_valid.then_some(&self.state.board_outline);
+        let (max_extents, smoothed) = self.build_smoothed_poly(zone, layer, board_outline, true)?;
         let smoothed = smoothed.unwrap_or_default();
         if self.zones[zone].zone.is_on_copper_layer() {
             Some(self.fill_copper_zone(zone, layer, &smoothed, &max_extents, caches))
@@ -509,16 +502,20 @@ fn first_pass(board: &Board, rules: &FillRules, connectivity: &ConnectivityData,
     stages.next("worker");
     let mut worker = Worker::new(board, rules, connectivity, parts);
     stages.next("board_index");
-    let index = BoardIndex::new(board, &worker);
+    let active_layers = order.iter().fold(Lset::EMPTY, |mut set, &(_, l)| { set.set(l); set });
+    let need_courtyards = worker.engine.has_rules_for_constraint_type(crate::libeval::drc_rule::DrcConstraintType::PhysicalClearance);
+    let index = BoardIndex::new(board, &worker, active_layers, need_courtyards);
     stages.next("jobs");
     let pass_context = op_trace::context();
+    let tri_memo = board.zone_triangulations.fill_memo().upgrade();
+    let board_items = board.tracks.len() + board.footprints.iter().map(|fp| fp.pads.len()).sum::<usize>();
+    let max_area = order.iter().map(|&(z, _)| zones[z].bbox.area()).max().unwrap_or(0);
     let work = |i: usize| {
-        if cancelled(rules) {
-            return;
-        }
+        if cancelled(rules) { return; }
         let (z, layer) = order[i];
         let _adopted = op_trace::adopt(&pass_context);
         let _scope = op_trace::scope(&format!("job z{z} {}", layer.name()));
+        let _heavy = state_view.heavy_gate.acquire_if(board_items >= 10_000 && max_area > 0 && zones[z].bbox.area() >= max_area / 4);
         let filler = Filler::new(&worker, &zones, Some(&index), state_view, Some(&live), rules.iterative_refill);
         let mut item_caches = FillCaches::default();
         let filled = filler.fill_single_zone(z, layer, &mut item_caches);
@@ -526,12 +523,15 @@ fn first_pass(board: &Board, rules: &FillRules, connectivity: &ConnectivityData,
         if let Some(fill) = filled {
             if board.zones.get(z).is_some_and(|zone| zone.is_on_copper_layer()) {
                 let _scope = op_trace::scope("triangulate");
-                inner_pool().install(|| cache_fill_triangulation(board, z, layer, &fill, rules.memo));
+                let mut ran = false;
+                state_view.flight.triangulations.run(memo::triangulation_key(z, &fill), || {
+                    ran = true;
+                    inner_pool().install(|| cache_fill_triangulation(board, z, layer, &fill, tri_memo.as_deref()));
+                });
+                if !ran { cache_fill_triangulation(board, z, layer, &fill, tri_memo.as_deref()); }
             }
             let _ = live.slots[i].set(fill);
-            if let Some(progress) = rules.progress {
-                progress.advance_progress();
-            }
+            if let Some(progress) = rules.progress { progress.advance_progress(); }
         }
     };
     dag::run_dag(&successors, &in_degree, &seeds, &work);
@@ -680,7 +680,10 @@ fn fill_traced(board: &mut Board, rules: &FillRules, zones: &[u32], connectivity
                 continue;
             }
             let poly = state.fills.get_mut(&(z, layer)).expect("every fill item has a fill");
-            if remove_islands(&mut board.zones[z], layer, poly, &layer_islands.isolated_outlines) {
+            let before = poly.outline_count();
+            let deleted = remove_islands(&mut board.zones[z], layer, poly, &layer_islands.isolated_outlines);
+            if !deleted.is_empty() {
+                super::connectivity::algo::prune_zone_fill_triangulation_outlines(board, z, layer, before, &deleted);
                 removed_island_layers.insert((z, layer));
             }
             if cancelled(rules) {
@@ -699,11 +702,13 @@ fn fill_traced(board: &mut Board, rules: &FillRules, zones: &[u32], connectivity
         progress.advance_phase(&progress.message());
         progress.keep_refreshing();
     }
+    (state.pre_knockout_fill, state.same_net_apron, state.pre_hatch_solid_fill, state.refill_results, state.post_prune_results) = Default::default();
 
     stages.next("outside_board");
     flashing::remove_islands_outside_board(board, zones, &mut state, rules.memo);
     stages.next("publish_final");
     publish_fills(board, &state, &to_fill);
+    state.fills = HashMap::new();
     let not_filled = std::mem::take(&mut state.refused).into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (z, zone) in as_before {
         if not_filled.contains(&z) {
@@ -748,10 +753,10 @@ fn refresh_zones_in_connectivity(connectivity: &mut ConnectivityData, board: &Bo
     connectivity.add_zones(board, &zones);
 }
 
-fn remove_islands(zone: &mut Zone, layer: PcbLayerId, poly: &mut ShapePolySet, isolated: &[i32]) -> bool {
+fn remove_islands(zone: &mut Zone, layer: PcbLayerId, poly: &mut ShapePolySet, isolated: &[i32]) -> Vec<i32> {
     let mut islands = isolated.to_vec();
     stl_sort::sort_by(&mut islands, |a, b| a > b);
-    let mut removed = false;
+    let mut removed = Vec::new();
     for idx in islands {
         let delete = match zone.island_removal_mode {
             IslandRemovalMode::Always => true,
@@ -760,7 +765,7 @@ fn remove_islands(zone: &mut Zone, layer: PcbLayerId, poly: &mut ShapePolySet, i
         };
         if delete {
             poly.delete_polygon_and_triangulation_data(idx, false);
-            removed = true;
+            removed.push(idx);
         } else {
             zone.fills.entry(layer).or_default().islands.insert(idx as usize);
         }
@@ -772,6 +777,7 @@ fn remove_islands(zone: &mut Zone, layer: PcbLayerId, poly: &mut ShapePolySet, i
 struct Refilled {
     fill: ShapePolySet,
     cache: Option<(u128, ShapePolySet)>,
+    post_prune: Option<(u128, ShapePolySet)>,
 }
 
 struct Refill<'r> {
@@ -791,6 +797,14 @@ impl Refill<'_> {
         let seeds = self.same_net_overlap_seeds();
         if removed_island_layers.is_empty() && seeds.is_empty() {
             return true;
+        }
+        let mut dirty_connectivity: Vec<u32> = Vec::new();
+        if !removed_island_layers.is_empty() {
+            let removed: Vec<FillKey> = removed_island_layers.iter().copied().collect();
+            publish_fills(self.board, self.state, &removed);
+            dirty_connectivity = removed.iter().map(|&(z, _)| z as u32).collect();
+            dirty_connectivity.sort_unstable();
+            dirty_connectivity.dedup();
         }
         let mut changed: BTreeSet<FillKey> = removed_island_layers.clone();
         changed.extend(seeds);
@@ -812,26 +826,18 @@ impl Refill<'_> {
             }
             let _scope = op_trace::scope(&format!("refill_wave{iteration}"));
             let before: Vec<u128> = to_refill.iter().map(|&(z, layer)| hash_of(&self.state.fills[&(z, layer)])).collect();
-            self.refill_wave(&to_refill);
-            if cancelled(self.rules) {
-                return true;
-            }
-            self.remove_refill_islands(&to_refill, initially_fully_isolated);
-            if cancelled(self.rules) {
-                return true;
-            }
-            changed = to_refill
-                .iter()
-                .zip(before)
-                .filter(|&(&(z, layer), old)| hash_of(&self.state.fills[&(z, layer)]) != old)
-                .map(|(&key, _)| key)
-                .collect();
-            if changed.is_empty() {
-                break;
-            }
-            if iteration + 1 >= MAX_REFILL_ITERATIONS {
-                return false;
-            }
+            let wave_changed = self.refill_wave(&to_refill, &before);
+            if cancelled(self.rules) { return true; }
+            if wave_changed.is_empty() { break; }
+            let mut refresh_zones = std::mem::take(&mut dirty_connectivity);
+            refresh_zones.extend(wave_changed.iter().map(|&(z, _)| z as u32));
+            refresh_zones.sort_unstable();
+            refresh_zones.dedup();
+            dirty_connectivity = self.remove_refill_islands(&to_refill, &refresh_zones, initially_fully_isolated);
+            if cancelled(self.rules) { return true; }
+            changed = to_refill.iter().zip(before).filter(|&(&(z, layer), old)| hash_of(&self.state.fills[&(z, layer)]) != old).map(|(&key, _)| key).collect();
+            if changed.is_empty() { break; }
+            if iteration + 1 >= MAX_REFILL_ITERATIONS { return false; }
         }
         true
     }
@@ -901,81 +907,90 @@ impl Refill<'_> {
         list
     }
 
-    fn refill_wave(&mut self, items: &[FillKey]) {
+    fn refill_wave(&mut self, items: &[FillKey], before: &[u128]) -> Vec<FillKey> {
         let board_cu = Lset::all_cu_mask(self.board.copper_layer_count);
-        let mut snapshot_layers = Lset::EMPTY;
-        for &(_, layer) in items {
-            snapshot_layers.set(layer);
-        }
+        let snapshot_layers = items.iter().fold(Lset::EMPTY, |mut s, &(_, l)| { s.set(l); s });
         let rule_memo = std::mem::take(&mut self.state.rule_memo);
-        let connectivity: &ConnectivityData = self.connectivity;
-        let board: &Board = self.board;
-        let state: &FillState = self.state;
+        let (connectivity, board, state) = (&*self.connectivity, &*self.board, &*self.state);
         let zones = zone_infos(board);
-        let mut snapshot: HashMap<FillKey, ShapePolySet> = HashMap::new();
+        let mut snapshot: HashMap<FillKey, Cow<'_, ShapePolySet>> = HashMap::new();
         for (i, info) in zones.iter().enumerate() {
-            if info.zone.is_rule_area {
-                continue;
-            }
+            if info.zone.is_rule_area { continue; }
             for layer in info.zone.layers.and(board_cu).and(snapshot_layers).seq() {
                 if let Some(fill) = live_fill(&zones, state, None, i, layer) {
-                    if fill.outline_count() > 0 {
-                        snapshot.insert((i, layer), fill.clone_drop_triangulation());
-                    }
+                    if fill.outline_count() > 0 { snapshot.insert((i, layer), fill); }
                 }
             }
         }
         let iterative = self.rules.iterative_refill;
+        let tri_memo = board.zone_triangulations.fill_memo().upgrade();
         let mut worker = Worker::new(board, self.rules, connectivity, self.parts);
         worker.expr.memo = rule_memo;
         let context = op_trace::context();
-        let refilled: Vec<Option<Refilled>> = items
+        let refilled: Vec<Option<(Refilled, bool)>> = items
             .par_iter()
-            .map(|&(z, layer)| {
+            .zip(before.par_iter())
+            .map(|(&(z, layer), &old_hash)| {
                 let _adopted = op_trace::adopt(&context);
                 let _scope = op_trace::scope(&format!("refill z{z} {}", layer.name()));
                 let filler = Filler::new(&worker, &zones, None, state, None, iterative);
-                let refilled = filler.refill_zone_from_cache(z, layer, &snapshot);
-                if let Some(refilled) = &refilled {
-                    cache_fill_triangulation(board, z, layer, &refilled.fill, self.rules.memo);
+                let refilled = filler.refill_zone_from_cache(z, layer, &snapshot)?;
+                let changed = hash_of(&refilled.fill) != old_hash;
+                if changed {
+                    let mut ran = false;
+                    state.flight.triangulations.run(memo::triangulation_key(z, &refilled.fill), || {
+                        ran = true;
+                        cache_fill_triangulation(board, z, layer, &refilled.fill, tri_memo.as_deref());
+                    });
+                    if !ran { cache_fill_triangulation(board, z, layer, &refilled.fill, tri_memo.as_deref()); }
                 }
-                refilled
+                Some((refilled, changed))
             })
             .collect();
         let rule_memo = std::mem::take(&mut worker.expr.memo);
         drop(worker);
         drop(zones);
         self.state.rule_memo = rule_memo;
-        for (&(z, layer), refilled) in items.iter().zip(refilled) {
-            let Some(refilled) = refilled else { continue };
-            if let Some(cached) = refilled.cache {
-                self.state.refill_results.insert((z, layer), cached);
+        let mut wave_changed = Vec::new();
+        for (&(z, layer), item) in items.iter().zip(refilled) {
+            let Some((refilled, changed)) = item else { continue };
+            if let Some(cached) = refilled.cache { self.state.refill_results.insert((z, layer), cached); }
+            if let Some(pp) = refilled.post_prune { self.state.post_prune_results.insert((z, layer), pp); }
+            if changed {
+                self.state.fills.insert((z, layer), refilled.fill);
+                wave_changed.push((z, layer));
             }
-            self.state.fills.insert((z, layer), refilled.fill);
         }
-        publish_fills(self.board, self.state, items);
+        if !wave_changed.is_empty() { publish_fills(self.board, self.state, &wave_changed); }
+        wave_changed
     }
 
-    fn remove_refill_islands(&mut self, items: &[FillKey], initially_fully_isolated: &BTreeSet<FillKey>) {
+    fn remove_refill_islands(&mut self, items: &[FillKey], refresh_zones: &[u32], initially_fully_isolated: &BTreeSet<FillKey>) -> Vec<u32> {
         let mut map: BTreeMap<u32, BTreeMap<PcbLayerId, IsolatedIslands>> = BTreeMap::new();
         for &(z, layer) in items {
             map.entry(z as u32).or_default().insert(layer, IsolatedIslands::default());
         }
-        refresh_zones_in_connectivity(self.connectivity, self.board, map.keys().copied());
+        refresh_zones_in_connectivity(self.connectivity, self.board, refresh_zones.iter().copied());
         self.connectivity.fill_isolated_islands_map(self.board, &mut map);
+        let mut removed_any: Vec<FillKey> = Vec::new();
         for (&z, zone_islands) in &map {
             let z = z as usize;
             for (&layer, layer_islands) in zone_islands {
-                if layer_islands.isolated_outlines.is_empty() {
-                    continue;
-                }
+                if layer_islands.isolated_outlines.is_empty() { continue; }
                 let poly = self.state.fills.get_mut(&(z, layer)).expect("every refill item has a fill");
-                if initially_fully_isolated.contains(&(z, layer)) && layer_islands.isolated_outlines.len() == poly.outline_count() as usize {
-                    continue;
+                if initially_fully_isolated.contains(&(z, layer)) && layer_islands.isolated_outlines.len() == poly.outline_count() as usize { continue; }
+                let before = poly.outline_count();
+                let deleted = remove_islands(&mut self.board.zones[z], layer, poly, &layer_islands.isolated_outlines);
+                if !deleted.is_empty() {
+                    super::connectivity::algo::prune_zone_fill_triangulation_outlines(self.board, z, layer, before, &deleted);
+                    removed_any.push((z, layer));
                 }
-                remove_islands(&mut self.board.zones[z], layer, poly, &layer_islands.isolated_outlines);
             }
         }
-        publish_fills(self.board, self.state, items);
+        if !removed_any.is_empty() { publish_fills(self.board, self.state, &removed_any); }
+        let mut dirty: Vec<u32> = removed_any.iter().map(|&(z, _)| z as u32).collect();
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
     }
 }

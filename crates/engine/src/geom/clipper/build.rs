@@ -135,6 +135,37 @@ impl<'a> Clipper64<'a> {
         self.succeeded
     }
 
+    fn release_sweep_state(&mut self) {
+        self.verts = Vec::new();
+        self.locmins = Vec::new();
+        self.minima_list = Vec::new();
+        self.ae = Vec::new();
+        self.ae_free = Vec::new();
+        self.cross_heap = Default::default();
+        self.top_heap = Default::default();
+        self.ael_blocks = Default::default();
+    }
+
+    pub(crate) fn into_execute(mut self, clip_type: ClipType, fill_rule: FillRule, closed_paths: &mut Paths64, open_paths: &mut Paths64) -> bool {
+        closed_paths.clear();
+        open_paths.clear();
+        if self.execute_internal(clip_type, fill_rule, false) {
+            self.release_sweep_state();
+            self.build_paths64(closed_paths, open_paths);
+        }
+        self.succeeded
+    }
+
+    pub(crate) fn into_execute_tree(mut self, clip_type: ClipType, fill_rule: FillRule, polytree: &mut PolyTree64, open_paths: &mut Paths64) -> bool {
+        if self.execute_internal(clip_type, fill_rule, true) {
+            self.release_sweep_state();
+            open_paths.clear();
+            polytree.clear();
+            self.build_tree64(polytree, open_paths);
+        }
+        self.succeeded
+    }
+
     pub fn execute_tree(
         &mut self,
         clip_type: ClipType,

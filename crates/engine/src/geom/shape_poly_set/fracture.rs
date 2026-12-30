@@ -177,10 +177,12 @@ fn fracture_single_cache_friendly(paths: &mut Polygon) {
             return;
         }
     }
+    drop(buckets);
     paths.truncate(1);
     let new_path = &mut paths[0];
     new_path.clear();
     new_path.set_closed(true);
+    new_path.reserve_points(edges.len());
     let mut e = 0usize;
     while edges[e].next != 0 {
         new_path.append(edges[e].p1, false);

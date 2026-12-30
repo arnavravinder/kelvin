@@ -26,7 +26,7 @@ pub use item_map::{Holders, ItemMap};
 use stored::with_stored_triangulations;
 pub use stored::zone_triangulation_text;
 pub use triangulations::{cache_zone_fill_triangulation, ZoneTriangulations};
-pub(crate) use triangulations::{zone_fill_poly_set, zone_layer_items};
+pub(crate) use triangulations::{prune_zone_fill_triangulation_outlines, zone_fill_poly_set, zone_layer_items};
 
 const SEQUENTIAL_BELOW: usize = 64;
 
@@ -944,27 +944,20 @@ fn conditionally_flashed(board: &Board, item: ItemRef, layer: PcbLayerId) -> boo
 
 fn check_zone_zone_connection(a: &CnItem, b: &CnItem) -> bool {
     let (Some(za), Some(zb)) = (&a.zone, &b.zone) else { return false };
-    if !za.has_valid_outline() || !zb.has_valid_outline() {
+    if !za.has_valid_outline() || !zb.has_valid_outline() || zb.layer != za.layer {
         return false;
     }
     let (box_a, box_b) = (a.bbox(), b.bbox());
-    if zb.layer != za.layer {
-        return false;
-    }
     if !box_a.intersects(&box_b) {
         return false;
     }
-    for &pt in za.outline().cpoints() {
-        if box_b.contains(pt) && zb.contains_point(pt) {
-            return true;
-        }
-    }
-    for &pt in zb.outline().cpoints() {
-        if box_a.contains(pt) && za.contains_point(pt) {
-            return true;
-        }
-    }
-    false
+    let (sa, sb, ba, bb) = if za.outline().point_count() <= zb.outline().point_count() {
+        (za, zb, &box_a, &box_b)
+    } else {
+        (zb, za, &box_b, &box_a)
+    };
+    sa.outline().cpoints().iter().any(|&pt| bb.contains(pt) && sb.contains_point(pt))
+        || sb.outline().cpoints().iter().any(|&pt| ba.contains(pt) && sa.contains_point(pt))
 }
 
 fn in_net_order(clusters: Vec<CnCluster>) -> Vec<CnCluster> {

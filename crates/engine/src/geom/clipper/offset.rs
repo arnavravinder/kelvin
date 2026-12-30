@@ -63,7 +63,10 @@ fn get_lowest_closed_path_info(paths: &[Path64], idx: &mut Option<usize>, is_neg
 
 impl Group {
     fn new(paths: &[Path64], join_type: JoinType, end_type: EndType) -> Group {
-        let mut paths_in = paths.to_vec();
+        Group::from_owned(paths.to_vec(), join_type, end_type)
+    }
+
+    fn from_owned(mut paths_in: Paths64, join_type: JoinType, end_type: EndType) -> Group {
         let is_joined = end_type == EndType::Polygon || end_type == EndType::Joined;
         for p in &mut paths_in {
             strip_duplicates(p, is_joined);
@@ -225,6 +228,13 @@ impl<'a> ClipperOffset<'a> {
             return;
         }
         self.groups.push(Group::new(paths, jt, et));
+    }
+
+    pub(crate) fn add_paths_owned(&mut self, paths: Paths64, jt: JoinType, et: EndType) {
+        if paths.is_empty() {
+            return;
+        }
+        self.groups.push(Group::from_owned(paths, jt, et));
     }
 
     pub fn clear(&mut self) {
@@ -433,12 +443,13 @@ impl<'a> ClipperOffset<'a> {
 
     fn offset_polygon(&mut self, is_reversed: bool, path: &Path64) {
         self.path_out.clear();
+        self.path_out.reserve(path.len());
         let mut k = path.len().wrapping_sub(1);
         for j in 0..path.len() {
             self.offset_point(is_reversed, path, j, k);
             k = j;
         }
-        self.solution.push(self.path_out.clone());
+        self.solution.push(std::mem::take(&mut self.path_out));
     }
 
     fn offset_open_joined(&mut self, is_reversed: bool, path: &Path64) {
@@ -503,10 +514,10 @@ impl<'a> ClipperOffset<'a> {
             k = j;
             j -= 1;
         }
-        self.solution.push(self.path_out.clone());
+        self.solution.push(std::mem::take(&mut self.path_out));
     }
 
-    fn do_group_offset(&mut self, group_idx: usize) {
+    fn do_group_offset(&mut self, group_idx: usize, consume: bool) {
         let group = &self.groups[group_idx];
         let (is_reversed, join_type, end_type, has_lowest) =
             (group.is_reversed, group.join_type, group.end_type, group.lowest_path_idx.is_some());
@@ -562,7 +573,7 @@ impl<'a> ClipperOffset<'a> {
                     p.z = pt.z;
                 }
 
-                self.solution.push(self.path_out.clone());
+                self.solution.push(std::mem::take(&mut self.path_out));
                 continue;
             }
 
@@ -577,7 +588,9 @@ impl<'a> ClipperOffset<'a> {
                 _ => self.offset_open_path(is_reversed, path_in),
             }
         }
-        self.groups[group_idx].paths_in = paths_in;
+        if !consume {
+            self.groups[group_idx].paths_in = paths_in;
+        }
     }
 
     fn calc_solution_capacity(&self) -> usize {
@@ -591,31 +604,43 @@ impl<'a> ClipperOffset<'a> {
         self.groups.iter().find(|g| g.end_type == EndType::Polygon).is_some_and(|g| g.is_reversed)
     }
 
-    fn execute_internal(&mut self, delta: f64, solution_tree: Option<&mut PolyTree64>) {
+    fn execute_internal(&mut self, delta: f64, solution_tree: Option<&mut PolyTree64>, consume: bool) {
         self.error_code = 0;
         if self.groups.is_empty() {
             return;
         }
+        let paths_reversed = self.check_reverse_orientation();
         self.solution.reserve(self.calc_solution_capacity());
 
         if delta.abs() < 0.5 {
-            for group in &self.groups {
-                self.solution.extend(group.paths_in.iter().cloned());
+            if consume {
+                for mut group in std::mem::take(&mut self.groups) {
+                    self.solution.append(&mut group.paths_in);
+                }
+            } else {
+                for group in &self.groups {
+                    self.solution.extend(group.paths_in.iter().cloned());
+                }
             }
         } else {
             self.temp_lim = if self.miter_limit <= 1.0 { 2.0 } else { 2.0 / (self.miter_limit * self.miter_limit) };
 
             self.delta = delta;
             for g in 0..self.groups.len() {
-                self.do_group_offset(g);
+                self.do_group_offset(g, consume);
             }
+        }
+
+        if consume {
+            self.groups = Vec::new();
+            self.norms = PathD::new();
+            self.path_out = Path64::new();
         }
 
         if self.solution.is_empty() {
             return;
         }
 
-        let paths_reversed = self.check_reverse_orientation();
         let solution = std::mem::take(&mut self.solution);
         let mut user_cb = self.z_callback.take();
         {
@@ -637,14 +662,15 @@ impl<'a> ClipperOffset<'a> {
                 },
             )));
             c.add_subject(&solution);
+            drop(solution);
             let fill = if paths_reversed { FillRule::Negative } else { FillRule::Positive };
             let mut open = Paths64::new();
             match solution_tree {
                 Some(tree) => {
-                    c.execute_tree(ClipType::Union, fill, tree, &mut open);
+                    c.into_execute_tree(ClipType::Union, fill, tree, &mut open);
                 }
                 None => {
-                    c.execute(ClipType::Union, fill, &mut self.solution, &mut open);
+                    c.into_execute(ClipType::Union, fill, &mut self.solution, &mut open);
                 }
             }
         }
@@ -654,14 +680,28 @@ impl<'a> ClipperOffset<'a> {
     pub fn execute(&mut self, delta: f64, paths64: &mut Paths64) {
         paths64.clear();
         self.solution = std::mem::take(paths64);
-        self.execute_internal(delta, None);
+        self.execute_internal(delta, None, false);
+        *paths64 = std::mem::take(&mut self.solution);
+    }
+
+    pub(crate) fn into_execute(mut self, delta: f64, paths64: &mut Paths64) {
+        paths64.clear();
+        self.solution = std::mem::take(paths64);
+        self.execute_internal(delta, None, true);
         *paths64 = std::mem::take(&mut self.solution);
     }
 
     pub fn execute_tree(&mut self, delta: f64, polytree: &mut PolyTree64) {
         polytree.clear();
         self.solution = Paths64::new();
-        self.execute_internal(delta, Some(polytree));
+        self.execute_internal(delta, Some(polytree), false);
+        self.solution = Paths64::new();
+    }
+
+    pub(crate) fn into_execute_tree(mut self, delta: f64, polytree: &mut PolyTree64) {
+        polytree.clear();
+        self.solution = Paths64::new();
+        self.execute_internal(delta, Some(polytree), true);
         self.solution = Paths64::new();
     }
 
